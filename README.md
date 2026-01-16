@@ -1,4 +1,4 @@
-# GUIDcorrector
+# PackageCorrector
 
 ## Why?
 Because when you decompile a unity game things like TMPro also get decompiled and decompilations aren't perfect at all but you can get TMPro in the package manager so you don't have to 
