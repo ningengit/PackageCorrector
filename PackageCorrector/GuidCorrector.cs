@@ -3,14 +3,26 @@ using System.Text;
 
 namespace PackageCorrector;
 
-public sealed record GuidMapping(string FileName, string IncorrectGuid, string CorrectGuid);
+public sealed record GuidMapping(string RelativePath, string IncorrectGuid, string CorrectGuid);
 
-public sealed record CorrectionResult(int MappingsFound, int FilesScanned, int FilesModified, int ReplacementsMade);
+public sealed record CorrectionResult(
+    int MappingsFound,
+    int FilesScanned,
+    int FilesModified,
+    int ReplacementsMade,
+    int FilesSkippedWithErrors);
 
 public static class GuidCorrector
 {
     private const string GuidPrefix = "guid:";
     private const int BinaryProbeSize = 4096;
+
+    private static readonly StringComparison PathComparison =
+        OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+    private sealed record MetaEntry(string RelativePath, string FileName, string Guid);
 
     public static string? ReadGuidFromMeta(string metaPath)
     {
@@ -19,7 +31,7 @@ public static class GuidCorrector
             if (line.StartsWith(GuidPrefix, StringComparison.Ordinal))
             {
                 string guid = line[GuidPrefix.Length..].Trim();
-                return guid.Length > 0 ? guid : null;
+                return IsValidGuid(guid) ? guid : null;
             }
         }
 
@@ -29,60 +41,79 @@ public static class GuidCorrector
     public static Dictionary<string, string> BuildGuidMap(
         string incorrectPackagePath,
         string correctPackagePath,
-        Action<GuidMapping>? onMapped = null)
+        Action<GuidMapping>? onMapped = null,
+        Action<string>? onWarning = null)
     {
-        var incorrectMetaFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (string metaPath in Directory.EnumerateFiles(incorrectPackagePath, "*.meta", SearchOption.AllDirectories))
-        {
-            string? guid = ReadGuidFromMeta(metaPath);
-            if (guid is not null)
-            {
-                incorrectMetaFiles[Path.GetFileName(metaPath)] = guid;
-            }
-        }
+        List<MetaEntry> incorrectEntries = ReadMetaEntries(incorrectPackagePath, onWarning);
+        List<MetaEntry> correctEntries = ReadMetaEntries(correctPackagePath, onWarning);
 
         var guidMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (string metaPath in Directory.EnumerateFiles(correctPackagePath, "*.meta", SearchOption.AllDirectories))
+        var incorrectByRelPath = new Dictionary<string, MetaEntry>(StringComparer.OrdinalIgnoreCase);
+        foreach (MetaEntry entry in incorrectEntries)
         {
-            string fileName = Path.GetFileName(metaPath);
-            if (!incorrectMetaFiles.TryGetValue(fileName, out string? incorrectGuid))
+            incorrectByRelPath[entry.RelativePath] = entry;
+        }
+
+        var unmatchedCorrect = new List<MetaEntry>();
+
+        // Pass 1: Match by exact relative path (handles duplicate filenames in different subfolders)
+        foreach (MetaEntry correct in correctEntries)
+        {
+            if (incorrectByRelPath.Remove(correct.RelativePath, out MetaEntry? incorrect))
+            {
+                TryAddMapping(guidMap, correct.RelativePath, incorrect.Guid, correct.Guid, onMapped, onWarning);
+            }
+            else
+            {
+                unmatchedCorrect.Add(correct);
+            }
+        }
+
+        // Pass 2: Fallback to bare filename only when unique on both sides
+        Dictionary<string, List<MetaEntry>> unmatchedIncorrectByName = GroupByFileName(incorrectByRelPath.Values);
+        Dictionary<string, List<MetaEntry>> unmatchedCorrectByName = GroupByFileName(unmatchedCorrect);
+
+        foreach (var (fileName, correctGroup) in unmatchedCorrectByName)
+        {
+            if (!unmatchedIncorrectByName.TryGetValue(fileName, out List<MetaEntry>? incorrectGroup))
             {
                 continue;
             }
 
-            string? correctGuid = ReadGuidFromMeta(metaPath);
-            if (correctGuid is null || string.Equals(incorrectGuid, correctGuid, StringComparison.OrdinalIgnoreCase))
+            if (incorrectGroup.Count > 1 || correctGroup.Count > 1)
             {
+                onWarning?.Invoke(
+                    $"Skipped ambiguous filename '{fileName}' ({incorrectGroup.Count} in decompiled package, {correctGroup.Count} in actual package).");
                 continue;
             }
 
-            guidMap[incorrectGuid] = correctGuid;
-            onMapped?.Invoke(new GuidMapping(fileName, incorrectGuid, correctGuid));
+            MetaEntry incorrect = incorrectGroup[0];
+            MetaEntry correct = correctGroup[0];
+            TryAddMapping(guidMap, correct.RelativePath, incorrect.Guid, correct.Guid, onMapped, onWarning);
         }
 
         return guidMap;
-    }
-
-    public static bool IsLikelyBinaryFile(string filePath)
-    {
-        using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-        Span<byte> buffer = stackalloc byte[BinaryProbeSize];
-        int bytesRead = stream.Read(buffer);
-        return buffer[..bytesRead].IndexOf((byte)0) >= 0;
     }
 
     public static CorrectionResult CorrectProject(
         string unityAssetsPath,
         IReadOnlyDictionary<string, string> guidMap,
         bool dryRun = false,
-        Action<string>? onFileCorrected = null)
+        IEnumerable<string>? excludedDirectories = null,
+        Action<string>? onFileCorrected = null,
+        Action<string, string>? onError = null)
     {
         if (guidMap.Count == 0)
         {
-            return new CorrectionResult(0, 0, 0, 0);
+            return new CorrectionResult(0, 0, 0, 0, 0);
         }
+
+        string[] excludedPrefixes = excludedDirectories?
+            .Where(static d => !string.IsNullOrWhiteSpace(d))
+            .Select(NormalizeDirectoryPrefix)
+            .Distinct(StringComparer.FromComparison(PathComparison))
+            .ToArray() ?? [];
 
         var lookupDict = new Dictionary<string, string>(guidMap, StringComparer.OrdinalIgnoreCase);
         var lookup = lookupDict.GetAlternateLookup<ReadOnlySpan<char>>();
@@ -92,39 +123,58 @@ public static class GuidCorrector
         int filesScanned = 0;
         int filesModified = 0;
         int totalReplacements = 0;
+        int filesSkippedWithErrors = 0;
+
+        IEnumerable<string> files = EnumerateFilesSafe(
+            unityAssetsPath,
+            excludedPrefixes,
+            (path, message) =>
+            {
+                Interlocked.Increment(ref filesSkippedWithErrors);
+                onError?.Invoke(path, message);
+            });
 
         Parallel.ForEach(
-            Directory.EnumerateFiles(unityAssetsPath, "*", SearchOption.AllDirectories),
+            files,
             filePath =>
             {
                 Interlocked.Increment(ref filesScanned);
 
-                if (IsLikelyBinaryFile(filePath))
+                try
                 {
-                    return;
+                    byte[]? rawBytes = ReadTextBytesOrNullIfBinary(filePath);
+                    if (rawBytes is null)
+                    {
+                        return;
+                    }
+
+                    // Latin1 maps bytes 0x00-0xFF 1:1 to chars without BOM sniffing,
+                    // preserving UTF-8 multi-byte sequences, BOMs, and line endings.
+                    string content = Encoding.Latin1.GetString(rawBytes);
+                    string updated = ReplaceGuids(content, searchValues, lookup, keyLengths, out int replacements);
+
+                    if (replacements == 0)
+                    {
+                        return;
+                    }
+
+                    if (!dryRun)
+                    {
+                        File.WriteAllBytes(filePath, Encoding.Latin1.GetBytes(updated));
+                    }
+
+                    Interlocked.Increment(ref filesModified);
+                    Interlocked.Add(ref totalReplacements, replacements);
+                    onFileCorrected?.Invoke(filePath);
                 }
-
-                // Latin1 maps bytes 0x00-0xFF 1:1 to chars without BOM sniffing, preserving UTF-8 multi-byte sequences, BOMs, and line endings.
-                byte[] rawBytes = File.ReadAllBytes(filePath);
-                string content = Encoding.Latin1.GetString(rawBytes);
-                string updated = ReplaceGuids(content, searchValues, lookup, keyLengths, out int replacements);
-
-                if (replacements == 0)
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                    return;
+                    Interlocked.Increment(ref filesSkippedWithErrors);
+                    onError?.Invoke(filePath, ex.Message);
                 }
-
-                if (!dryRun)
-                {
-                    File.WriteAllBytes(filePath, Encoding.Latin1.GetBytes(updated));
-                }
-
-                Interlocked.Increment(ref filesModified);
-                Interlocked.Add(ref totalReplacements, replacements);
-                onFileCorrected?.Invoke(filePath);
             });
 
-        return new CorrectionResult(guidMap.Count, filesScanned, filesModified, totalReplacements);
+        return new CorrectionResult(guidMap.Count, filesScanned, filesModified, totalReplacements, filesSkippedWithErrors);
     }
 
     public static string ReplaceGuids(
@@ -184,5 +234,244 @@ public static class GuidCorrector
 
         builder.Append(span[cursor..]);
         return builder.ToString();
+    }
+
+    private static bool IsValidGuid(ReadOnlySpan<char> guid)
+    {
+        if (guid.Length != 32)
+        {
+            return false;
+        }
+
+        foreach (char c in guid)
+        {
+            if (!char.IsAsciiHexDigit(c))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static List<MetaEntry> ReadMetaEntries(string rootPath, Action<string>? onWarning)
+    {
+        var entries = new List<MetaEntry>();
+
+        foreach (string metaPath in EnumerateFilesSafe(
+            rootPath,
+            [],
+            (path, message) => onWarning?.Invoke($"Could not access '{path}': {message}"),
+            "*.meta"))
+        {
+            try
+            {
+                string? guid = ReadGuidFromMeta(metaPath);
+                if (guid is null)
+                {
+                    continue;
+                }
+
+                string relativePath = Path.GetRelativePath(rootPath, metaPath).Replace('\\', '/');
+                entries.Add(new MetaEntry(relativePath, Path.GetFileName(metaPath), guid));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                onWarning?.Invoke($"Could not read '{metaPath}': {ex.Message}");
+            }
+        }
+
+        return entries;
+    }
+
+    private static Dictionary<string, List<MetaEntry>> GroupByFileName(IEnumerable<MetaEntry> entries)
+    {
+        var grouped = new Dictionary<string, List<MetaEntry>>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (MetaEntry entry in entries)
+        {
+            if (!grouped.TryGetValue(entry.FileName, out List<MetaEntry>? list))
+            {
+                list = [];
+                grouped[entry.FileName] = list;
+            }
+
+            list.Add(entry);
+        }
+
+        return grouped;
+    }
+
+    private static void TryAddMapping(
+        Dictionary<string, string> guidMap,
+        string relativePath,
+        string incorrectGuid,
+        string correctGuid,
+        Action<GuidMapping>? onMapped,
+        Action<string>? onWarning)
+    {
+        if (string.Equals(incorrectGuid, correctGuid, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        if (guidMap.TryGetValue(incorrectGuid, out string? existingTarget))
+        {
+            if (!string.Equals(existingTarget, correctGuid, StringComparison.OrdinalIgnoreCase))
+            {
+                onWarning?.Invoke(
+                    $"Conflicting GUID mapping for {incorrectGuid} ({relativePath}): already mapped to {existingTarget}, skipping {correctGuid}.");
+            }
+            return;
+        }
+
+        guidMap[incorrectGuid] = correctGuid;
+        onMapped?.Invoke(new GuidMapping(relativePath, incorrectGuid, correctGuid));
+    }
+
+    private static byte[]? ReadTextBytesOrNullIfBinary(string filePath)
+    {
+        using var stream = new FileStream(
+            filePath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            bufferSize: BinaryProbeSize,
+            FileOptions.SequentialScan);
+
+        long fileLength = stream.Length;
+        if (fileLength == 0)
+        {
+            return null;
+        }
+
+        int probeSize = (int)Math.Min(BinaryProbeSize, fileLength);
+        byte[] probeBuffer = new byte[probeSize];
+        int probeRead = ReadUpTo(stream, probeBuffer, 0, probeSize);
+
+        if (probeRead == 0 || probeBuffer.AsSpan(0, probeRead).IndexOf((byte)0) >= 0)
+        {
+            return null;
+        }
+
+        if (fileLength <= BinaryProbeSize)
+        {
+            return probeRead == probeBuffer.Length ? probeBuffer : probeBuffer[..probeRead];
+        }
+
+        if (fileLength > Array.MaxLength)
+        {
+            throw new IOException($"File exceeds maximum in-memory size ({fileLength:N0} bytes).");
+        }
+
+        byte[] result = new byte[(int)fileLength];
+        Buffer.BlockCopy(probeBuffer, 0, result, 0, probeRead);
+
+        int totalRead = probeRead + ReadUpTo(stream, result, probeRead, result.Length - probeRead);
+        if (totalRead < result.Length)
+        {
+            return result[..totalRead];
+        }
+
+        int extraByte = stream.ReadByte();
+        if (extraByte == -1)
+        {
+            return result;
+        }
+
+        using var ms = new MemoryStream(result.Length + BinaryProbeSize);
+        ms.Write(result, 0, result.Length);
+        ms.WriteByte((byte)extraByte);
+        stream.CopyTo(ms);
+        return ms.ToArray();
+    }
+
+    private static int ReadUpTo(Stream stream, byte[] buffer, int offset, int count)
+    {
+        int totalRead = 0;
+        while (totalRead < count)
+        {
+            int read = stream.Read(buffer, offset + totalRead, count - totalRead);
+            if (read == 0)
+            {
+                break;
+            }
+            totalRead += read;
+        }
+        return totalRead;
+    }
+
+    private static IEnumerable<string> EnumerateFilesSafe(
+        string rootPath,
+        string[] excludedDirPrefixes,
+        Action<string, string>? onError,
+        string searchPattern = "*")
+    {
+        var pendingDirs = new Stack<string>();
+        pendingDirs.Push(Path.GetFullPath(rootPath));
+
+        while (pendingDirs.Count > 0)
+        {
+            string currentDir = pendingDirs.Pop();
+
+            if (IsDirectoryExcluded(currentDir, excludedDirPrefixes))
+            {
+                continue;
+            }
+
+            IEnumerable<string> files;
+            try
+            {
+                files = Directory.EnumerateFiles(currentDir, searchPattern, SearchOption.TopDirectoryOnly);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                onError?.Invoke(currentDir, ex.Message);
+                continue;
+            }
+
+            foreach (string file in files)
+            {
+                yield return file;
+            }
+
+            try
+            {
+                foreach (string subDir in Directory.EnumerateDirectories(currentDir, "*", SearchOption.TopDirectoryOnly))
+                {
+                    if (!IsDirectoryExcluded(subDir, excludedDirPrefixes))
+                    {
+                        pendingDirs.Push(subDir);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                onError?.Invoke(currentDir, ex.Message);
+            }
+        }
+    }
+
+    private static string NormalizeDirectoryPrefix(string dirPath) =>
+        Path.GetFullPath(dirPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+        + Path.DirectorySeparatorChar;
+
+    private static bool IsDirectoryExcluded(string dirPath, string[] excludedDirPrefixes)
+    {
+        if (excludedDirPrefixes.Length == 0)
+        {
+            return false;
+        }
+
+        string normalizedDir = NormalizeDirectoryPrefix(dirPath);
+        foreach (string excludedPrefix in excludedDirPrefixes)
+        {
+            if (normalizedDir.StartsWith(excludedPrefix, PathComparison))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

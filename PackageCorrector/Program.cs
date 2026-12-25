@@ -60,7 +60,8 @@ Console.WriteLine("Building GUID map...");
 Dictionary<string, string> guidMap = GuidCorrector.BuildGuidMap(
     incorrectPackagePath,
     correctPackagePath,
-    mapping => Console.WriteLine($"Mapped: {mapping.IncorrectGuid} -> {mapping.CorrectGuid} ({mapping.FileName})"));
+    mapping => Console.WriteLine($"Mapped: {mapping.IncorrectGuid} -> {mapping.CorrectGuid} ({mapping.RelativePath})"),
+    warning => Console.Error.WriteLine($"Warning: {warning}"));
 
 if (guidMap.Count == 0)
 {
@@ -80,12 +81,20 @@ CorrectionResult result = GuidCorrector.CorrectProject(
     unityAssetsPath,
     guidMap,
     dryRun,
-    filePath =>
+    excludedDirectories: [incorrectPackagePath, correctPackagePath],
+    onFileCorrected: filePath =>
     {
         string prefix = dryRun ? "[Dry Run] Would correct:" : "Corrected:";
         lock (consoleLock)
         {
             Console.WriteLine($"{prefix} {filePath}");
+        }
+    },
+    onError: (filePath, message) =>
+    {
+        lock (consoleLock)
+        {
+            Console.Error.WriteLine($"Error (skipped): {filePath} — {message}");
         }
     });
 
@@ -99,6 +108,12 @@ Console.WriteLine($"Mappings found: {result.MappingsFound}");
 Console.WriteLine($"Files scanned:  {result.FilesScanned}");
 Console.WriteLine($"Files {(dryRun ? "matched" : "modified")}: {result.FilesModified}");
 Console.WriteLine($"Replacements:   {result.ReplacementsMade}");
+
+if (result.FilesSkippedWithErrors > 0)
+{
+    Console.Error.WriteLine($"Files skipped due to errors: {result.FilesSkippedWithErrors}");
+    return 2;
+}
 
 return 0;
 
