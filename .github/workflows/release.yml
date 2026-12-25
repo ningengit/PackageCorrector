@@ -24,50 +24,57 @@ jobs:
           - rid: win-x64
             os: windows-latest
             archive: zip
-            smoke_test: true
           - rid: win-arm64
-            os: windows-latest
+            os: windows-11-arm
             archive: zip
-            smoke_test: false
           - rid: linux-x64
             os: ubuntu-latest
             archive: tar.gz
-            smoke_test: true
           - rid: linux-arm64
-            os: ubuntu-latest
+            os: ubuntu-24.04-arm
             archive: tar.gz
-            smoke_test: false
           - rid: osx-x64
-            os: macos-15
+            os: macos-15-intel
             archive: tar.gz
-            smoke_test: false
           - rid: osx-arm64
             os: macos-15
             archive: tar.gz
-            smoke_test: true
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup .NET 10
+      - name: Setup .NET 11
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.x'
+
+      - name: Install Native AOT prerequisites (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang zlib1g-dev
+        shell: bash
 
       - name: Publish (${{ matrix.rid }})
         run: |
           dotnet publish PackageCorrector/PackageCorrector.csproj \
             -c Release \
             -r ${{ matrix.rid }} \
-            --self-contained true \
-            -p:PublishSingleFile=true \
-            -p:PublishTrimmed=true \
-            -p:EnableCompressionInSingleFile=true \
-            -p:IncludeNativeLibrariesForSelfExtract=true \
             -p:DebugType=none \
             -p:DebugSymbols=false \
+            -p:StripSymbols=true \
             -o publish
+        shell: bash
+
+      - name: Remove leftover debug symbols (Windows)
+        if: runner.os == 'Windows'
+        run: Get-ChildItem -Path publish -Include *.pdb,*.dbg -Recurse -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+        shell: pwsh
+
+      - name: Remove leftover debug symbols (Unix)
+        if: runner.os != 'Windows'
+        run: rm -rf publish/*.pdb publish/*.dbg publish/*.dSYM
         shell: bash
 
       - name: Ad-hoc codesign macOS binary
@@ -76,12 +83,12 @@ jobs:
         shell: bash
 
       - name: Smoke test binary (Windows)
-        if: matrix.smoke_test && runner.os == 'Windows'
+        if: runner.os == 'Windows'
         run: ./publish/PackageCorrector.exe --help
         shell: pwsh
 
       - name: Smoke test binary (Unix)
-        if: matrix.smoke_test && runner.os != 'Windows'
+        if: runner.os != 'Windows'
         run: |
           chmod +x publish/PackageCorrector
           ./publish/PackageCorrector --help
@@ -133,6 +140,7 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release create "${{ github.ref_name }}" release-assets/* \
             --repo "${{ github.repository }}" \
