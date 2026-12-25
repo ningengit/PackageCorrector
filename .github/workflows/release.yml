@@ -38,11 +38,11 @@ jobs:
             archive: tar.gz
             smoke_test: false
           - rid: osx-x64
-            os: macos-latest
+            os: macos-15
             archive: tar.gz
             smoke_test: false
           - rid: osx-arm64
-            os: macos-latest
+            os: macos-15
             archive: tar.gz
             smoke_test: true
 
