@@ -1,26 +1,41 @@
 # PackageCorrector
 
+Now rewritten in C# (.NET 10) with zero external dependencies.
+
 ## Why?
-Because when you decompile a unity game things like TMPro also get decompiled and decompilations aren't perfect at all but you can get TMPro in the package manager so you don't have to 
-modify the decompiled package's code, shaders or whatever in order to make it work you can just use this GUID corrector which changes the GUIDs from the decompiled package to the one you got
-from the package manager or whatever you got it.
+Because when you decompile a Unity game, things like TextMeshPro (TMPro) also get decompiled, and decompilations aren't perfect at all. Instead of manually fixing the decompiled package's code, shaders, and assets, you can install the real package from Unity Package Manager and use this GUID corrector to swap every decompiled GUID in your project to the real package's GUIDs.
 
-## wtf is a "guid"?
-a (G)lobally (U)nique (ID)entifier is a 128-bit text string that represents an identification (ID) unity uses this in their *.meta files so that they know what is what
+## What is a GUID?
+A Globally Unique Identifier (GUID) is a 128-bit hex string that Unity stores in `*.meta` files to track which asset or script is referenced where.
 
-## how it works
-if we change this let's say we have
-this guid (gb375d2c421da9a141a06fc1e9774eae5) in a *.meta file called "textmeshpro" from a decompiled package and (446635c639a68754da00264d9ac02476) also in a *.meta file called "textmeshpro.cs" 
-from TMPro which we got from package manager and the whole project uses (gb375d2c421da9a141a06fc1e9774eae5) instead of the **actual** (446635c639a68754da00264d9ac02476) right? what this guid corrector does
-is it goes through the decompiled package gets the guids in this case (gb375d2c421da9a141a06fc1e9774eae5) and finds another *.meta file with the same name in the "actual package" folder and retrieves (446635c639a68754da00264d9ac02476) next it finds all the places where "gb375d2c421da9a141a06fc1e9774eae5" occures and replaces it with (446635c639a68754da00264d9ac02476)
+## How it works
+Suppose a decompiled `TextMeshPro.cs.meta` has GUID `b375d2c421da9a141a06fc1e9774eae5`, while the real `TextMeshPro.cs.meta` from Package Manager has GUID `446635c639a68754da00264d9ac02476`. PackageCorrector scans both folders to match `*.meta` files by filename, builds a map of `incorrectGuid -> correctGuid`, and replaces all occurrences across your Unity `Assets` folder in a single parallel pass (skipping binary files and preserving encodings and line endings).
 
-## Instructions
+## Requirements
+- [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) (or newer) to build and run from source.
 
-DecompiledPackagePath: The path for a decompiled package which is usually in "\Assets\Scripts\".
+## Usage
 
-ActualPackagePath: The path where the actual package is that usually being "\Library\PackageCache\".
+### Interactive mode
+Run the app and paste the three folder paths when prompted:
 
-UnityProjectPath: Path of the unity project's "Assets" folder "\Assets\".
+```sh
+dotnet run --project PackageCorrector
+```
 
-just download & run the program run it input the paths press enter and wait after it finishes you're done.
- 
+- **DecompiledPackagePath**: Folder containing the decompiled package (usually `\Assets\Scripts\[Package]`).
+- **ActualPackagePath**: Folder containing the real package (usually `\Library\PackageCache\[Package]`).
+- **UnityProjectPath**: Path to the Unity project's `Assets` folder (`\Assets`).
+
+### Command-line mode
+Pass all three paths directly as arguments (add `--dry-run` to preview changes without modifying any files):
+
+```sh
+dotnet run --project PackageCorrector -- "<decompiledPackagePath>" "<actualPackagePath>" "<unityAssetsPath>" [--dry-run]
+```
+
+### Build & Publish
+```sh
+dotnet build PackageCorrector.sln -c Release
+dotnet publish PackageCorrector/PackageCorrector.csproj -c Release -o publish
+```
