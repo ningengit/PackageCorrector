@@ -27,6 +27,8 @@ internal static class Program
         Run("Interactive auto mode confirms, rejects, and supports manual/dry-run", TestInteractiveAutoMode);
         Run("Interactive 0-arg detects project from current directory", TestInteractiveZeroArgCurrentDirectory);
         Run("Interactive approves multiple pairs in one session", TestInteractiveMultiplePairs);
+        Run("Auto-detect broken .dll -> package folder", TestAutoDetectorBrokenDllToPackageFolder);
+        Run("Auto-detect ranks all matches and interactive picks #2", TestAutoDetectorRanksAndPicksSecondMatch);
 
         Console.WriteLine();
         Console.WriteLine($"Passed: {_passed}, Failed: {_failed}");
@@ -613,7 +615,8 @@ internal static class Program
                 """);
 
             // Also expose a real DLL containing UnityEngine.Object; System.Object still must not pair.
-            CopyFixtureDll(Path.Combine(assets, "Plugins", "UnityEngine.dll"), "edededededededededededededededed");
+            // Placed under Packages/ so it is only an actual candidate (not a broken DLL under Assets).
+            CopyFixtureDll(Path.Combine(root, "Packages", "UnityEngine.dll"), "edededededededededededededededed");
 
             List<DetectedPackagePair> pairs = PackageAutoDetector.DetectPairs(root);
             AssertEqual(0, pairs.Count, "namespace collision must not produce a pair");
@@ -648,10 +651,11 @@ internal static class Program
         try
         {
             string original = File.ReadAllText(prefab);
-            (int exitCode, string stdout, _) = RunAppWithInput("n\n", assets);
-            AssertEqual(1, exitCode, "rejecting pairs falls back to manual entry and EOF fails validation");
+            (int exitCode, string stdout, _) = RunAppWithInput("n\ns\n", assets);
+            AssertEqual(1, exitCode, "skipping the only match falls back to manual entry and EOF fails validation");
+            AssertTrue(stdout.Contains("No other matches were found", StringComparison.Ordinal), "single-match message");
             AssertTrue(stdout.Contains("Falling back to manual", StringComparison.Ordinal), "manual fallback message");
-            AssertEqual(original, File.ReadAllText(prefab), "rejected pair must not modify files");
+            AssertEqual(original, File.ReadAllText(prefab), "skipped pair must not modify files");
         }
         finally
         {
@@ -677,7 +681,7 @@ internal static class Program
         try
         {
             string original = File.ReadAllText(prefab);
-            (int exitCode, string stdout, string stderr) = RunAppWithInput("d\ny\n", root);
+            (int exitCode, string stdout, string stderr) = RunAppWithInput("d\ny\ny\n", root);
             AssertEqual(0, exitCode, $"dry-run choice exit code (stderr: {stderr})");
             AssertTrue(stdout.Contains("[Dry Run] Would correct:", StringComparison.Ordinal), "dry-run output");
             AssertEqual(original, File.ReadAllText(prefab), "dry-run choice must not modify files");
@@ -731,12 +735,14 @@ internal static class Program
             const string oldGuidB = "24242424242424242424242424242424";
             const string newGuidB = "bdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbd";
 
+            // Use a namespace absent from FixtureTypes so PkgB.dll (a broken DLL under Assets as well as
+            // the actual target for PkgB) does not also match this package.
             WriteScript(Path.Combine(brokenA, "Runtime"), "InventoryPanel", oldGuidA, """
-                namespace Game.UI;
+                namespace Game.Inventory;
                 public sealed class InventoryPanel { }
                 """);
             WriteScript(Path.Combine(actualA, "Runtime"), "InventoryPanel", newGuidA, """
-                namespace Game.UI;
+                namespace Game.Inventory;
                 public sealed class InventoryPanel { }
                 """);
 
@@ -771,6 +777,138 @@ internal static class Program
             AssertEqual(expectedPrefab, File.ReadAllText(prefab), "both approved pairs applied in one session");
             AssertEqual(excludedSourceText, File.ReadAllText(excludedSource), "broken source excluded from rewrite");
             AssertEqual(dllMetaBefore, File.ReadAllText(dllB + ".meta"), "actual DLL meta excluded from rewrite");
+        }
+        finally
+        {
+            DeleteTempDir(root);
+        }
+    }
+
+    private static void TestAutoDetectorBrokenDllToPackageFolder()
+    {
+        string root = CreateTempDir();
+        try
+        {
+            string assets = Path.Combine(root, "Assets");
+            string package = Path.Combine(root, "Library", "PackageCache", "com.unity.textmeshpro@3.0.6");
+            Directory.CreateDirectory(Path.Combine(root, "ProjectSettings"));
+            Directory.CreateDirectory(Path.Combine(package, "Runtime"));
+
+            string brokenDll = Path.Combine(assets, "Plugins", "Unity.TextMeshPro.dll");
+            CopyFixtureDll(brokenDll, "abababababababababababababababab");
+
+            WriteScript(Path.Combine(package, "Runtime"), "TextMeshProUGUI", "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd", """
+                namespace TMPro
+                {
+                    public class TextMeshProUGUI { }
+                }
+                """);
+            WriteScript(Path.Combine(package, "Runtime"), "TMP_FontAsset", "efefefefefefefefefefefefefefefef", """
+                namespace TMPro
+                {
+                    public class TMP_FontAsset { }
+                }
+                """);
+
+            List<DetectedPackageSource> sources = PackageAutoDetector.DetectSources(root);
+            AssertEqual(1, sources.Count, "one broken source");
+            DetectedPackageSource source = sources[0];
+            AssertEqual(Path.GetFullPath(brokenDll), source.BrokenPath, "broken dll path");
+            AssertEqual(1, source.Candidates.Count, "one match for broken dll");
+            DetectedPackagePair pair = source.BestMatch;
+            AssertEqual(Path.GetFullPath(package), pair.ActualPath, "actual package folder");
+            AssertEqual(PackageMappingMode.DllToFolder, pair.Mode, "mode");
+            AssertEqual(".dll -> Folder", pair.ModeDisplay, "mode display");
+            AssertEqual(1, pair.MatchCount, "match count");
+            AssertEqual(10, pair.TotalScripts, "broken dll type count");
+            AssertEqual(1, pair.ExactNamespaceMatchCount, "exact namespace match count");
+            AssertEqual(0, pair.MetaFilenameOverlap, "no meta overlap for dll source");
+            AssertTrue(pair.SampleMatchedTypes.Contains("TMPro.TextMeshProUGUI"), "sample matched type");
+            AssertEqual(100.0 / 10.0, pair.MatchPercentage, "coverage against broken dll type count");
+        }
+        finally
+        {
+            DeleteTempDir(root);
+        }
+    }
+
+    private static void TestAutoDetectorRanksAndPicksSecondMatch()
+    {
+        string root = CreateTempDir();
+        try
+        {
+            string assets = Path.Combine(root, "Assets");
+            string broken = Path.Combine(assets, "Scripts", "MyPkg");
+            string topPackage = Path.Combine(root, "Library", "PackageCache", "com.example.best@1.0.0");
+            string secondPackage = Path.Combine(root, "Library", "PackageCache", "com.example.alt@1.0.0");
+            Directory.CreateDirectory(Path.Combine(root, "ProjectSettings"));
+            Directory.CreateDirectory(Path.Combine(broken, "Runtime"));
+            Directory.CreateDirectory(Path.Combine(topPackage, "Runtime"));
+            Directory.CreateDirectory(Path.Combine(secondPackage, "Runtime"));
+
+            const string oldPanelGuid = "11111111111111111111111111111111";
+            const string oldSettingsGuid = "22222222222222222222222222222222";
+            const string topPanelGuid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            const string topSettingsGuid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            const string secondPanelGuid = "cccccccccccccccccccccccccccccccc";
+
+            WriteScript(Path.Combine(broken, "Runtime"), "InventoryPanel", oldPanelGuid, """
+                namespace Game.UI;
+                public sealed class InventoryPanel { }
+                """);
+            WriteScript(Path.Combine(broken, "Runtime"), "SettingsAsset", oldSettingsGuid, """
+                namespace Game.UI
+                {
+                    public class SettingsAsset { }
+                }
+                """);
+
+            WriteScript(Path.Combine(topPackage, "Runtime"), "InventoryPanel", topPanelGuid, """
+                namespace Game.UI;
+                public sealed class InventoryPanel { }
+                """);
+            WriteScript(Path.Combine(topPackage, "Runtime"), "SettingsAsset", topSettingsGuid, """
+                namespace Game.UI
+                {
+                    public class SettingsAsset { }
+                }
+                """);
+            WriteScript(Path.Combine(secondPackage, "Runtime"), "InventoryPanel", secondPanelGuid, """
+                namespace Game.UI;
+                public sealed class InventoryPanel { }
+                """);
+
+            string prefab = Path.Combine(assets, "Prefabs", "Test.prefab");
+            Directory.CreateDirectory(Path.GetDirectoryName(prefab)!);
+            File.WriteAllText(
+                prefab,
+                "m_Panel: {fileID: 11500000, guid: " + oldPanelGuid + ", type: 3}\n" +
+                "m_Settings: {fileID: 11500000, guid: " + oldSettingsGuid + ", type: 3}\n");
+
+            List<DetectedPackageSource> sources = PackageAutoDetector.DetectSources(root);
+            AssertEqual(1, sources.Count, "one broken source");
+            AssertEqual(2, sources[0].Candidates.Count, "two ranked candidates");
+            DetectedPackagePair first = sources[0].Candidates[0];
+            DetectedPackagePair second = sources[0].Candidates[1];
+            AssertEqual(Path.GetFullPath(topPackage), first.ActualPath, "#1 is the package with more matches");
+            AssertEqual(Path.GetFullPath(secondPackage), second.ActualPath, "#2 is the package with fewer matches");
+            AssertEqual(2, first.MatchCount, "top match count");
+            AssertEqual(100.0, first.MatchPercentage, "top coverage");
+            AssertEqual(1, second.MatchCount, "second match count");
+            AssertEqual(50.0, second.MatchPercentage, "second coverage");
+            AssertTrue(second.SampleMatchedTypes.Contains("Game.UI.InventoryPanel"), "second sample");
+            AssertTrue(!second.SampleMatchedTypes.Contains("Game.UI.SettingsAsset"), "second lacks SettingsAsset sample");
+
+            (int exitCode, string stdout, string stderr) = RunAppWithInput("n\n2\ny\n", root);
+            AssertEqual(0, exitCode, $"pick #2 exit code (stderr: {stderr})");
+            AssertTrue(stdout.Contains("All matching candidates", StringComparison.Ordinal), "candidate list displayed");
+            AssertTrue(
+                stdout.Contains("Selected: " + Path.GetFullPath(secondPackage), StringComparison.Ordinal),
+                "selected second candidate");
+            string expectedPrefab =
+                "m_Panel: {fileID: 11500000, guid: " + secondPanelGuid + ", type: 3}\n" +
+                "m_Settings: {fileID: 11500000, guid: " + oldSettingsGuid + ", type: 3}\n";
+            AssertEqual(expectedPrefab, File.ReadAllText(prefab), "second candidate applied; unmapped reference preserved");
         }
         finally
         {

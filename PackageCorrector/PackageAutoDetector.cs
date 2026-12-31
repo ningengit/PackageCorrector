@@ -4,6 +4,8 @@ public enum PackageMappingMode
 {
     FolderToFolder,
     FolderToDll,
+    DllToFolder,
+    DllToDll,
 }
 
 public sealed record DetectedPackagePair(
@@ -17,14 +19,30 @@ public sealed record DetectedPackagePair(
     int MetaFilenameOverlap,
     IReadOnlyList<string> SampleMatchedTypes)
 {
-    public string ModeDisplay => Mode == PackageMappingMode.FolderToFolder
-        ? "Folder -> Folder"
-        : "Folder -> .dll";
+    public string ModeDisplay => Mode switch
+    {
+        PackageMappingMode.FolderToFolder => "Folder -> Folder",
+        PackageMappingMode.FolderToDll => "Folder -> .dll",
+        PackageMappingMode.DllToFolder => ".dll -> Folder",
+        _ => ".dll -> .dll",
+    };
+
+    public bool BrokenIsDll => Mode is PackageMappingMode.DllToFolder or PackageMappingMode.DllToDll;
+
+    public string MatchedItemKind => BrokenIsDll ? "types" : "scripts";
+}
+
+public sealed record DetectedPackageSource(
+    string BrokenPath,
+    IReadOnlyList<DetectedPackagePair> Candidates)
+{
+    public DetectedPackagePair BestMatch => Candidates[0];
 }
 
 /// <summary>
-/// Discovers likely decompiled package folders under Assets and matches them against
-/// real packages under Library/PackageCache, Packages, or compiled .dll files.
+/// Discovers likely broken package sources under Assets (decompiled script folders and
+/// compiled .dll files) and ranks all matching actual package candidates under
+/// Library/PackageCache, Packages, or compiled .dll files.
 /// </summary>
 public static class PackageAutoDetector
 {
@@ -48,6 +66,14 @@ public static class PackageAutoDetector
         List<ScriptEntry> Scripts,
         HashSet<TypeKey> TypeKeys,
         HashSet<string> MetaFileNames);
+
+    private sealed record BrokenSource(
+        string Path,
+        bool IsDll,
+        PackageInput Input,
+        FolderSignature? Folder,
+        List<TypeKey>? DllTypes,
+        int TotalCount);
 
     private sealed record ActualCandidate(
         string Path,
@@ -104,62 +130,77 @@ public static class PackageAutoDetector
         return false;
     }
 
-    public static List<DetectedPackagePair> DetectPairs(string unityProjectOrAssetsPath, Action<string>? onWarning = null)
+    public static List<DetectedPackageSource> DetectSources(
+        string unityProjectOrAssetsPath,
+        Action<string>? onWarning = null)
     {
         if (!TryResolveUnityProject(unityProjectOrAssetsPath, out string projectRoot))
         {
             return [];
         }
 
-        return DetectPairsForProject(projectRoot, onWarning);
+        return DetectSourcesForProject(projectRoot, onWarning);
     }
 
-    public static List<DetectedPackagePair> DetectPairsForProject(string projectRoot, Action<string>? onWarning = null)
+    public static List<DetectedPackageSource> DetectSourcesForProject(
+        string projectRoot,
+        Action<string>? onWarning = null)
     {
         string root = TrimPath(Path.GetFullPath(projectRoot));
-        var brokenFolders = DiscoverBrokenFolderCandidates(root, onWarning);
+        var brokenSources = DiscoverBrokenSources(root, onWarning);
         var actualCandidates = DiscoverActualCandidates(root, onWarning);
-        var results = new List<DetectedPackagePair>();
+        var results = new List<DetectedPackageSource>();
 
-        foreach (string brokenFolder in brokenFolders)
+        foreach (BrokenSource broken in brokenSources)
         {
-            if (!PackageInput.TryResolve(brokenFolder, out PackageInput? brokenInput, out _) || brokenInput is null)
-            {
-                continue;
-            }
-
-            FolderSignature brokenSignature = ReadFolderSignature(brokenFolder, onWarning);
-            DetectedPackagePair? best = null;
+            var candidates = new List<DetectedPackagePair>();
 
             foreach (ActualCandidate actual in actualCandidates)
             {
-                if (PathComparer.Equals(brokenFolder, actual.Path))
+                if (PathComparer.Equals(broken.Path, actual.Path))
                 {
                     continue;
                 }
 
-                DetectedPackagePair? candidate = EvaluatePair(
-                    brokenInput,
-                    brokenFolder,
-                    brokenSignature,
-                    actual,
-                    onWarning);
-
-                if (candidate is not null && IsBetter(candidate, best))
+                DetectedPackagePair? candidate = EvaluateCandidate(broken, actual, onWarning);
+                if (candidate is not null)
                 {
-                    best = candidate;
+                    candidates.Add(candidate);
                 }
             }
 
-            if (best is not null)
+            if (candidates.Count == 0)
             {
-                results.Add(best);
+                continue;
             }
+
+            candidates.Sort(CompareCandidates);
+            results.Add(new DetectedPackageSource(broken.Path, candidates));
         }
 
         results.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.BrokenPath, b.BrokenPath));
         return results;
     }
+
+    /// <summary>
+    /// Convenience helper returning only the #1 best match for each broken source.
+    /// </summary>
+    public static List<DetectedPackagePair> DetectPairs(
+        string unityProjectOrAssetsPath,
+        Action<string>? onWarning = null) =>
+        DetectSources(unityProjectOrAssetsPath, onWarning)
+            .Select(static source => source.BestMatch)
+            .ToList();
+
+    /// <summary>
+    /// Convenience helper returning only the #1 best match for each broken source.
+    /// </summary>
+    public static List<DetectedPackagePair> DetectPairsForProject(
+        string projectRoot,
+        Action<string>? onWarning = null) =>
+        DetectSourcesForProject(projectRoot, onWarning)
+            .Select(static source => source.BestMatch)
+            .ToList();
 
     private static bool IsUnityProject(string directory) =>
         Directory.Exists(Path.Combine(directory, "Assets")) &&
@@ -229,6 +270,118 @@ public static class PackageAutoDetector
         return roots;
     }
 
+    private static List<BrokenSource> DiscoverBrokenSources(string projectRoot, Action<string>? onWarning)
+    {
+        var sources = new List<BrokenSource>();
+        var seenPaths = new HashSet<string>(PathComparer);
+
+        foreach (string folder in DiscoverBrokenFolderCandidates(projectRoot, onWarning))
+        {
+            string fullPath = TrimPath(Path.GetFullPath(folder));
+            if (!seenPaths.Add(fullPath))
+            {
+                continue;
+            }
+
+            if (!PackageInput.TryResolve(fullPath, out PackageInput? input, out _) || input is null)
+            {
+                continue;
+            }
+
+            FolderSignature signature = ReadFolderSignature(fullPath, includeNestedDlls: false, onWarning);
+            int totalCount = signature.Scripts.Count > 0
+                ? signature.Scripts.Count
+                : signature.MetaFileNames.Count;
+            if (totalCount == 0)
+            {
+                continue;
+            }
+
+            sources.Add(new BrokenSource(fullPath, false, input, signature, null, totalCount));
+        }
+
+        string assets = Path.Combine(projectRoot, "Assets");
+        if (Directory.Exists(assets))
+        {
+            foreach (string dllPath in SafeEnumerateFiles(assets, "*.dll", onWarning))
+            {
+                string fullPath = TrimPath(Path.GetFullPath(dllPath));
+                if (!fullPath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) || !seenPaths.Add(fullPath))
+                {
+                    continue;
+                }
+
+                if (!TryReadDllTypes(fullPath, onWarning, out List<TypeKey>? dllTypes) ||
+                    dllTypes is null ||
+                    dllTypes.Count == 0)
+                {
+                    continue;
+                }
+
+                if (!PackageInput.TryResolve(fullPath, out PackageInput? input, out _) || input is null)
+                {
+                    continue;
+                }
+
+                sources.Add(new BrokenSource(fullPath, true, input, null, dllTypes, dllTypes.Count));
+            }
+        }
+
+        sources.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.Path, b.Path));
+        return sources;
+    }
+
+    private static bool TryReadDllTypes(
+        string dllPath,
+        Action<string>? onWarning,
+        out List<TypeKey>? typeKeys)
+    {
+        typeKeys = null;
+        string metaPath = dllPath + ".meta";
+        if (!File.Exists(metaPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (GuidCorrector.ReadGuidFromMeta(metaPath) is null)
+            {
+                return false;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            onWarning?.Invoke($"Could not read '{metaPath}': {ex.Message}");
+            return false;
+        }
+
+        List<DllTypeDefinition> types;
+        try
+        {
+            types = DllMetadataReader.ReadTypes(dllPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or BadImageFormatException)
+        {
+            onWarning?.Invoke($"Skipping unreadable DLL '{dllPath}': {ex.Message}");
+            return false;
+        }
+
+        var keys = new List<TypeKey>();
+        var seen = new HashSet<TypeKey>();
+        foreach (DllTypeDefinition type in types)
+        {
+            var key = new TypeKey(type.Namespace, type.Name);
+            if (seen.Add(key))
+            {
+                keys.Add(key);
+            }
+        }
+
+        typeKeys = keys;
+        return true;
+    }
+
     private static List<ActualCandidate> DiscoverActualCandidates(string projectRoot, Action<string>? onWarning)
     {
         var candidates = new List<ActualCandidate>();
@@ -256,7 +409,7 @@ public static class PackageAutoDetector
                     continue;
                 }
 
-                FolderSignature signature = ReadFolderSignature(fullPath, onWarning);
+                FolderSignature signature = ReadFolderSignature(fullPath, includeNestedDlls: true, onWarning);
                 candidates.Add(new ActualCandidate(fullPath, false, input, signature, null));
             }
         }
@@ -279,36 +432,10 @@ public static class PackageAutoDetector
                     continue;
                 }
 
-                string metaPath = fullPath + ".meta";
-                if (!File.Exists(metaPath))
+                if (!TryReadDllTypes(fullPath, onWarning, out List<TypeKey>? dllTypes) ||
+                    dllTypes is null ||
+                    !seenPaths.Add(fullPath))
                 {
-                    continue;
-                }
-
-                string? guid;
-                try
-                {
-                    guid = GuidCorrector.ReadGuidFromMeta(metaPath);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    onWarning?.Invoke($"Could not read '{metaPath}': {ex.Message}");
-                    continue;
-                }
-
-                if (guid is null || !seenPaths.Add(fullPath))
-                {
-                    continue;
-                }
-
-                List<DllTypeDefinition> types;
-                try
-                {
-                    types = DllMetadataReader.ReadTypes(fullPath);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or BadImageFormatException)
-                {
-                    onWarning?.Invoke($"Skipping unreadable DLL '{fullPath}': {ex.Message}");
                     continue;
                 }
 
@@ -317,12 +444,7 @@ public static class PackageAutoDetector
                     continue;
                 }
 
-                var typeKeys = new HashSet<TypeKey>();
-                foreach (DllTypeDefinition type in types)
-                {
-                    typeKeys.Add(new TypeKey(type.Namespace, type.Name));
-                }
-
+                var typeKeys = new HashSet<TypeKey>(dllTypes);
                 candidates.Add(new ActualCandidate(fullPath, true, input, null, typeKeys));
             }
         }
@@ -330,7 +452,10 @@ public static class PackageAutoDetector
         return candidates;
     }
 
-    private static FolderSignature ReadFolderSignature(string folder, Action<string>? onWarning)
+    private static FolderSignature ReadFolderSignature(
+        string folder,
+        bool includeNestedDlls,
+        Action<string>? onWarning)
     {
         var scripts = new List<ScriptEntry>();
         var typeKeys = new HashSet<TypeKey>();
@@ -385,99 +510,162 @@ public static class PackageAutoDetector
             }
         }
 
-        return new FolderSignature(scripts, typeKeys, metaFileNames);
-    }
-
-    private static DetectedPackagePair? EvaluatePair(
-        PackageInput brokenInput,
-        string brokenPath,
-        FolderSignature brokenSignature,
-        ActualCandidate actual,
-        Action<string>? onWarning)
-    {
-        PackageMappingMode mode = actual.IsDll ? PackageMappingMode.FolderToDll : PackageMappingMode.FolderToFolder;
-        int totalScripts = brokenSignature.Scripts.Count;
-        int matchCount = 0;
-        int exactNamespaceMatches = 0;
-        int metaOverlap = 0;
-        var samples = new List<string>();
-
-        if (!actual.IsDll && actual.Folder is not null)
+        if (includeNestedDlls)
         {
-            foreach (string metaName in brokenSignature.MetaFileNames)
+            foreach (string dllPath in SafeEnumerateFiles(folder, "*.dll", onWarning))
             {
-                if (actual.Folder.MetaFileNames.Contains(metaName))
-                {
-                    metaOverlap++;
-                }
-            }
-        }
-
-        if (totalScripts > 0)
-        {
-            HashSet<TypeKey>? actualTypeKeys = actual.IsDll ? actual.DllTypeKeys : actual.Folder?.TypeKeys;
-            if (actualTypeKeys is null)
-            {
-                return null;
-            }
-
-            var seenSamples = new HashSet<string>(StringComparer.Ordinal);
-            foreach (ScriptEntry entry in brokenSignature.Scripts)
-            {
-                if (entry.Type is null)
+                string fullDllPath = TrimPath(Path.GetFullPath(dllPath));
+                if (!fullDllPath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
 
-                TypeKey key = TypeKey.From(entry.Type);
+                List<DllTypeDefinition> types;
+                try
+                {
+                    types = DllMetadataReader.ReadTypes(fullDllPath);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or BadImageFormatException)
+                {
+                    onWarning?.Invoke($"Skipping unreadable DLL '{fullDllPath}': {ex.Message}");
+                    continue;
+                }
+
+                foreach (DllTypeDefinition type in types)
+                {
+                    typeKeys.Add(new TypeKey(type.Namespace, type.Name));
+                }
+            }
+        }
+
+        return new FolderSignature(scripts, typeKeys, metaFileNames);
+    }
+
+    private static DetectedPackagePair? EvaluateCandidate(
+        BrokenSource broken,
+        ActualCandidate actual,
+        Action<string>? onWarning)
+    {
+        PackageMappingMode mode = (broken.IsDll, actual.IsDll) switch
+        {
+            (false, false) => PackageMappingMode.FolderToFolder,
+            (false, true) => PackageMappingMode.FolderToDll,
+            (true, false) => PackageMappingMode.DllToFolder,
+            (true, true) => PackageMappingMode.DllToDll,
+        };
+
+        HashSet<TypeKey>? actualTypeKeys = actual.IsDll ? actual.DllTypeKeys : actual.Folder?.TypeKeys;
+        FolderSignature? actualFolder = actual.Folder;
+        int matchCount = 0;
+        int exactNamespaceMatches = 0;
+        int metaOverlap = 0;
+        var samples = new List<string>();
+        var seenSamples = new HashSet<string>(StringComparer.Ordinal);
+
+        void AddSample(string displayName)
+        {
+            if (samples.Count < 5 && seenSamples.Add(displayName))
+            {
+                samples.Add(displayName);
+            }
+        }
+
+        if (broken.IsDll)
+        {
+            if (actualTypeKeys is null || broken.DllTypes is null || broken.DllTypes.Count == 0)
+            {
+                return null;
+            }
+
+            foreach (TypeKey key in broken.DllTypes)
+            {
                 if (actualTypeKeys.Contains(key))
                 {
                     matchCount++;
                     exactNamespaceMatches++;
-                    string displayName = key.DisplayName;
-                    if (samples.Count < 5 && seenSamples.Add(displayName))
-                    {
-                        samples.Add(displayName);
-                    }
+                    AddSample(key.DisplayName);
                 }
             }
 
             if (matchCount == 0)
             {
-                // No shared namespace+class type: reject even if bare filenames or
-                // namespaces individually happen to collide (e.g. System.Object vs UnityEngine.Object).
                 return null;
             }
         }
         else
         {
-            // Scriptless packages can only be paired by .meta filename overlap as a secondary signal.
-            if (actual.IsDll || actual.Folder is null || metaOverlap == 0)
+            FolderSignature brokenFolder = broken.Folder!;
+
+            if (!actual.IsDll && actualFolder is not null)
             {
-                return null;
+                foreach (string metaName in brokenFolder.MetaFileNames)
+                {
+                    if (actualFolder.MetaFileNames.Contains(metaName))
+                    {
+                        metaOverlap++;
+                    }
+                }
             }
 
-            matchCount = metaOverlap;
-            totalScripts = brokenSignature.MetaFileNames.Count;
-            foreach (string metaName in brokenSignature.MetaFileNames)
+            if (brokenFolder.Scripts.Count > 0)
             {
-                if (samples.Count < 5 && actual.Folder.MetaFileNames.Contains(metaName))
+                if (actualTypeKeys is null)
                 {
-                    samples.Add(metaName);
+                    return null;
+                }
+
+                foreach (ScriptEntry entry in brokenFolder.Scripts)
+                {
+                    if (entry.Type is null)
+                    {
+                        continue;
+                    }
+
+                    TypeKey key = TypeKey.From(entry.Type);
+                    if (actualTypeKeys.Contains(key))
+                    {
+                        matchCount++;
+                        exactNamespaceMatches++;
+                        AddSample(key.DisplayName);
+                    }
+                }
+
+                if (matchCount == 0)
+                {
+                    // No shared namespace+class type: reject even if bare filenames or
+                    // namespaces individually happen to collide (e.g. System.Object vs UnityEngine.Object).
+                    return null;
+                }
+            }
+            else
+            {
+                // Scriptless packages can only be paired with folders by .meta filename overlap.
+                if (actual.IsDll || actualFolder is null || metaOverlap == 0)
+                {
+                    return null;
+                }
+
+                matchCount = metaOverlap;
+                foreach (string metaName in brokenFolder.MetaFileNames)
+                {
+                    if (actualFolder.MetaFileNames.Contains(metaName))
+                    {
+                        AddSample(metaName);
+                    }
                 }
             }
         }
 
-        double percentage = totalScripts > 0 ? 100.0 * matchCount / totalScripts : 0;
+        double percentage = broken.TotalCount > 0 ? 100.0 * matchCount / broken.TotalCount : 0;
 
         CorrectionPlan plan;
         try
         {
-            plan = CorrectionPlanner.BuildPlan(brokenInput, actual.Input);
+            plan = CorrectionPlanner.BuildPlan(broken.Input, actual.Input);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or BadImageFormatException or InvalidOperationException)
         {
-            onWarning?.Invoke($"Could not evaluate '{brokenPath}' -> '{actual.Path}': {ex.Message}");
+            onWarning?.Invoke($"Could not evaluate '{broken.Path}' -> '{actual.Path}': {ex.Message}");
             return null;
         }
 
@@ -487,45 +675,47 @@ public static class PackageAutoDetector
         }
 
         return new DetectedPackagePair(
-            brokenPath,
+            broken.Path,
             actual.Path,
             mode,
             matchCount,
-            totalScripts,
+            broken.TotalCount,
             percentage,
             exactNamespaceMatches,
             metaOverlap,
             samples);
     }
 
-    private static bool IsBetter(DetectedPackagePair candidate, DetectedPackagePair? current)
+    private static int CompareCandidates(DetectedPackagePair a, DetectedPackagePair b)
     {
-        if (current is null)
+        // 1. Exact (Namespace, ClassName) overlap count, descending.
+        int comparison = b.MatchCount.CompareTo(a.MatchCount);
+        if (comparison != 0)
         {
-            return true;
+            return comparison;
         }
 
-        if (candidate.MatchCount != current.MatchCount)
+        // 2. Coverage against the broken source's script/type count, descending.
+        comparison = b.MatchPercentage.CompareTo(a.MatchPercentage);
+        if (comparison != 0)
         {
-            return candidate.MatchCount > current.MatchCount;
+            return comparison;
         }
 
-        if (candidate.MatchPercentage != current.MatchPercentage)
+        // 3. .meta filename overlap (secondary signal for Folder -> Folder), descending.
+        comparison = b.MetaFilenameOverlap.CompareTo(a.MetaFilenameOverlap);
+        if (comparison != 0)
         {
-            return candidate.MatchPercentage > current.MatchPercentage;
+            return comparison;
         }
 
-        if (candidate.ExactNamespaceMatchCount != current.ExactNamespaceMatchCount)
+        comparison = b.ExactNamespaceMatchCount.CompareTo(a.ExactNamespaceMatchCount);
+        if (comparison != 0)
         {
-            return candidate.ExactNamespaceMatchCount > current.ExactNamespaceMatchCount;
+            return comparison;
         }
 
-        if (candidate.MetaFilenameOverlap != current.MetaFilenameOverlap)
-        {
-            return candidate.MetaFilenameOverlap > current.MetaFilenameOverlap;
-        }
-
-        return StringComparer.Ordinal.Compare(candidate.ActualPath, current.ActualPath) < 0;
+        return StringComparer.Ordinal.Compare(a.ActualPath, b.ActualPath);
     }
 
     private static void AddBrokenRoot(List<string> roots, string path)

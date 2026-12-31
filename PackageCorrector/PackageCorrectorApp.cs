@@ -12,6 +12,14 @@ public static class PackageCorrectorApp
         EndOfInput,
     }
 
+    private enum CandidateListOutcome
+    {
+        Selected,
+        Skipped,
+        ManualEntry,
+        Cancelled,
+    }
+
     public static int Run(string[] args)
     {
         if (args.Any(static a => a is "-h" or "--help"))
@@ -194,10 +202,10 @@ public static class PackageCorrectorApp
         Console.WriteLine($"Assets folder: {assetsPath}");
         Console.WriteLine("Auto-detecting broken -> actual package pairs...");
 
-        List<DetectedPackagePair> pairs;
+        List<DetectedPackageSource> sources;
         try
         {
-            pairs = PackageAutoDetector.DetectPairsForProject(
+            sources = PackageAutoDetector.DetectSourcesForProject(
                 projectRoot,
                 warning => Console.Error.WriteLine($"Warning: {warning}"));
         }
@@ -207,7 +215,7 @@ public static class PackageCorrectorApp
             return 1;
         }
 
-        if (pairs.Count == 0)
+        if (sources.Count == 0)
         {
             Console.WriteLine("No package pairs were auto-detected.");
             Console.WriteLine("Falling back to manual 3-path entry.");
@@ -215,44 +223,70 @@ public static class PackageCorrectorApp
         }
 
         Console.WriteLine();
-        Console.WriteLine($"Detected {pairs.Count} package pair(s):");
-        for (int i = 0; i < pairs.Count; i++)
-        {
-            DisplayPair(pairs[i], i + 1, pairs.Count);
-        }
-
-        return ConfirmAndRunPairs(assetsPath, pairs, dryRun);
+        Console.WriteLine($"Detected {sources.Count} package pair(s):");
+        return ConfirmAndRunSources(assetsPath, sources, dryRun);
     }
 
-    private static void DisplayPair(DetectedPackagePair pair, int index, int count)
+    private static string FormatMatchStats(DetectedPackagePair pair) =>
+        $"{pair.MatchCount}/{pair.TotalScripts} {pair.MatchedItemKind} matched " +
+        $"({pair.MatchPercentage:0.#}%, {pair.ExactNamespaceMatchCount} exact namespace+class matches)";
+
+    private static void DisplayBestMatch(DetectedPackageSource source, int index, int count)
+    {
+        DetectedPackagePair best = source.BestMatch;
+        Console.WriteLine();
+        Console.WriteLine($"  [{index}/{count}] Broken: {source.BrokenPath}");
+        Console.WriteLine($"       #1 Best match: {best.ActualPath}");
+        Console.WriteLine($"       Mode:   {best.ModeDisplay}");
+        Console.WriteLine($"       Match:  {FormatMatchStats(best)}");
+        if (best.SampleMatchedTypes.Count > 0)
+        {
+            Console.WriteLine($"       Samples: {string.Join(", ", best.SampleMatchedTypes)}");
+        }
+
+        if (source.Candidates.Count > 1)
+        {
+            Console.WriteLine(
+                $"       Other matches: {source.Candidates.Count - 1} " +
+                $"(answer 'n' to see all {source.Candidates.Count} candidates)");
+        }
+    }
+
+    private static void DisplayCandidateList(DetectedPackageSource source)
     {
         Console.WriteLine();
-        Console.WriteLine($"  [{index}/{count}] Broken -> Actual ({pair.ModeDisplay})");
-        Console.WriteLine($"       Broken: {pair.BrokenPath}");
-        Console.WriteLine($"       Actual: {pair.ActualPath}");
-        Console.WriteLine($"       Mode:   {pair.ModeDisplay}");
-        Console.WriteLine(
-            $"       Match:  {pair.MatchCount}/{pair.TotalScripts} scripts matched " +
-            $"({pair.MatchPercentage:0.#}%, {pair.ExactNamespaceMatchCount} exact namespace+class matches)");
-        if (pair.SampleMatchedTypes.Count > 0)
+        Console.WriteLine($"All matching candidates for: {source.BrokenPath}");
+        for (int i = 0; i < source.Candidates.Count; i++)
         {
-            Console.WriteLine($"       Samples: {string.Join(", ", pair.SampleMatchedTypes)}");
+            DetectedPackagePair candidate = source.Candidates[i];
+            Console.WriteLine();
+            Console.WriteLine($"  [{i + 1}] {candidate.ActualPath}");
+            Console.WriteLine($"      Mode:  {candidate.ModeDisplay}");
+            Console.WriteLine($"      Match: {FormatMatchStats(candidate)}");
+            if (candidate.SampleMatchedTypes.Count > 0)
+            {
+                Console.WriteLine($"      Samples: {string.Join(", ", candidate.SampleMatchedTypes)}");
+            }
         }
     }
 
-    private static int ConfirmAndRunPairs(string assetsPath, List<DetectedPackagePair> pairs, bool dryRun)
+    private static int ConfirmAndRunSources(
+        string assetsPath,
+        List<DetectedPackageSource> sources,
+        bool dryRun)
     {
         var selected = new List<DetectedPackagePair>();
         bool sessionDryRun = dryRun;
 
-        for (int i = 0; i < pairs.Count; i++)
+        for (int i = 0; i < sources.Count; i++)
         {
-            DetectedPackagePair pair = pairs[i];
+            DetectedPackageSource source = sources[i];
+            DisplayBestMatch(source, i + 1, sources.Count);
+
             while (true)
             {
-                Console.WriteLine();
-                Console.WriteLine($"Approve pair {i + 1}/{pairs.Count}: {pair.BrokenPath} -> {pair.ActualPath}");
-                string? answer = Prompt("Choice [y]es / [n]o / [a]ll / [d]ry-run / [m]anual: ");
+                string? answer = Prompt(
+                    "Is this the right match? [Y/n(choose from all matches)/s(kip)/a(ll)/d(ry-run)/m(anual)]: ");
                 if (answer is null)
                 {
                     Console.WriteLine("Cancelled.");
@@ -262,36 +296,58 @@ public static class PackageCorrectorApp
                 string choice = answer.ToLowerInvariant();
                 if (choice.Length == 0 || choice is "y" or "yes")
                 {
-                    selected.Add(pair);
+                    selected.Add(source.BestMatch);
                     break;
                 }
 
                 if (choice is "n" or "no")
                 {
+                    CandidateListOutcome outcome = ChooseFromCandidateList(source, selected);
+                    if (outcome == CandidateListOutcome.Cancelled)
+                    {
+                        return 1;
+                    }
+
+                    if (outcome == CandidateListOutcome.ManualEntry)
+                    {
+                        return RunManualInteractive(sessionDryRun);
+                    }
+
+                    break;
+                }
+
+                if (choice is "s" or "skip")
+                {
+                    Console.WriteLine($"Skipped: {source.BrokenPath}");
                     break;
                 }
 
                 if (choice is "a" or "all")
                 {
-                    selected.AddRange(pairs.Skip(i));
-                    i = pairs.Count;
+                    for (int j = i; j < sources.Count; j++)
+                    {
+                        selected.Add(sources[j].BestMatch);
+                    }
+
+                    i = sources.Count;
                     break;
                 }
 
                 if (choice is "d" or "dry-run" or "dryrun")
                 {
-                    selected.AddRange(pairs.Skip(i));
-                    sessionDryRun = true;
-                    i = pairs.Count;
-                    break;
+                    sessionDryRun = !sessionDryRun;
+                    Console.WriteLine(sessionDryRun
+                        ? "Dry-run preview enabled; no files will be modified."
+                        : "Dry-run preview disabled; files will be modified when applied.");
+                    continue;
                 }
 
                 if (IsManualChoice(choice))
                 {
-                    return RunManualInteractive(dryRun);
+                    return RunManualInteractive(sessionDryRun);
                 }
 
-                Console.WriteLine("Please enter y, n, a, d, or m.");
+                Console.WriteLine("Please enter y, n, s, a, d, or m.");
             }
         }
 
@@ -299,15 +355,18 @@ public static class PackageCorrectorApp
         {
             Console.WriteLine();
             Console.WriteLine("No package pairs approved. Falling back to manual 3-path entry.");
-            return RunManualInteractive(dryRun);
+            return RunManualInteractive(sessionDryRun);
         }
 
         Console.WriteLine();
         Console.WriteLine($"Resolved Unity Assets path: '{assetsPath}'");
-        ConfirmationAnswer assetAnswer = AskConfirmation($"Apply replacements inside '{assetsPath}'? [Y/n]");
+        string assetPrompt = sessionDryRun
+            ? $"Apply replacements inside '{assetsPath}'? (dry-run preview; no files will be modified) [Y/n]"
+            : $"Apply replacements inside '{assetsPath}'? [Y/n]";
+        ConfirmationAnswer assetAnswer = AskConfirmation(assetPrompt);
         if (assetAnswer == ConfirmationAnswer.Manual)
         {
-            return RunManualInteractive(dryRun);
+            return RunManualInteractive(sessionDryRun);
         }
 
         if (assetAnswer == ConfirmationAnswer.EndOfInput)
@@ -322,6 +381,146 @@ public static class PackageCorrectorApp
         }
 
         return ApplyDetectedPairs(assetsPath, selected, sessionDryRun);
+    }
+
+    private static CandidateListOutcome ChooseFromCandidateList(
+        DetectedPackageSource source,
+        List<DetectedPackagePair> selected)
+    {
+        if (source.Candidates.Count == 1)
+        {
+            Console.WriteLine();
+            Console.WriteLine("No other matches were found for this broken source.");
+            while (true)
+            {
+                string? answer = Prompt("Choice [s]kip / [m]anual (custom actual package path): ");
+                if (answer is null)
+                {
+                    Console.WriteLine("Cancelled.");
+                    return CandidateListOutcome.Cancelled;
+                }
+
+                string choice = answer.ToLowerInvariant();
+                if (choice is "s" or "skip")
+                {
+                    Console.WriteLine($"Skipped: {source.BrokenPath}");
+                    return CandidateListOutcome.Skipped;
+                }
+
+                if (IsManualChoice(choice))
+                {
+                    return PromptForCustomActualPath(source, selected);
+                }
+
+                Console.WriteLine("Please enter s to skip or m to enter a custom actual package path.");
+            }
+        }
+
+        DisplayCandidateList(source);
+        while (true)
+        {
+            string? answer = Prompt(
+                $"Select candidate number (1-{source.Candidates.Count}), [s]kip, or [m]anual (custom actual package path): ");
+            if (answer is null)
+            {
+                Console.WriteLine("Cancelled.");
+                return CandidateListOutcome.Cancelled;
+            }
+
+            string choice = answer.ToLowerInvariant();
+            if (int.TryParse(choice, out int index))
+            {
+                if (index >= 1 && index <= source.Candidates.Count)
+                {
+                    DetectedPackagePair chosen = source.Candidates[index - 1];
+                    selected.Add(chosen);
+                    Console.WriteLine($"Selected: {chosen.ActualPath}");
+                    return CandidateListOutcome.Selected;
+                }
+
+                Console.WriteLine($"Please enter a number between 1 and {source.Candidates.Count}.");
+                continue;
+            }
+
+            if (choice is "s" or "skip")
+            {
+                Console.WriteLine($"Skipped: {source.BrokenPath}");
+                return CandidateListOutcome.Skipped;
+            }
+
+            if (IsManualChoice(choice))
+            {
+                return PromptForCustomActualPath(source, selected);
+            }
+
+            Console.WriteLine(
+                $"Please enter a number between 1 and {source.Candidates.Count}, s to skip, or m for a custom actual package path.");
+        }
+    }
+
+    private static CandidateListOutcome PromptForCustomActualPath(
+        DetectedPackageSource source,
+        List<DetectedPackagePair> selected)
+    {
+        while (true)
+        {
+            Console.WriteLine();
+            Console.WriteLine($"Enter a custom actual package folder or .dll path for: {source.BrokenPath}");
+            string? input = ReadNormalizedLine();
+            if (input is null)
+            {
+                Console.WriteLine("Cancelled.");
+                return CandidateListOutcome.Cancelled;
+            }
+
+            if (input.Length == 0)
+            {
+                Console.WriteLine("Path cannot be empty (enter 's' to skip).");
+                continue;
+            }
+
+            if (input.Equals("s", StringComparison.OrdinalIgnoreCase) ||
+                input.Equals("skip", StringComparison.OrdinalIgnoreCase))
+            {
+                Console.WriteLine($"Skipped: {source.BrokenPath}");
+                return CandidateListOutcome.Skipped;
+            }
+
+            if (!PackageInput.TryResolve(input, out PackageInput? actualInput, out string? actualError) ||
+                actualInput is null)
+            {
+                Console.Error.WriteLine($"Error: Actual package path: {actualError}");
+                continue;
+            }
+
+            if (!PackageInput.TryResolve(source.BrokenPath, out PackageInput? brokenInput, out string? brokenError) ||
+                brokenInput is null)
+            {
+                Console.Error.WriteLine($"Error: Broken package path: {brokenError}");
+                return CandidateListOutcome.Skipped;
+            }
+
+            PackageMappingMode mode = (brokenInput.IsDll, actualInput.IsDll) switch
+            {
+                (false, false) => PackageMappingMode.FolderToFolder,
+                (false, true) => PackageMappingMode.FolderToDll,
+                (true, false) => PackageMappingMode.DllToFolder,
+                (true, true) => PackageMappingMode.DllToDll,
+            };
+            var customPair = new DetectedPackagePair(
+                source.BrokenPath,
+                actualInput.Path,
+                mode,
+                0,
+                0,
+                0,
+                0,
+                0,
+                []);
+            selected.Add(customPair);
+            Console.WriteLine($"Selected custom actual package: {actualInput.Path} ({customPair.ModeDisplay})");
+            return CandidateListOutcome.Selected;
+        }
     }
 
     private static int ApplyDetectedPairs(string assetsPath, List<DetectedPackagePair> selected, bool dryRun)
@@ -605,10 +804,15 @@ public static class PackageCorrectorApp
         Console.WriteLine("  1 arg    Auto-detect package pairs for the given Unity project folder (or its Assets folder).");
         Console.WriteLine("  3 args   Explicit non-interactive mode for scripts/automation (paths may be folders or .dll files).");
         Console.WriteLine();
-        Console.WriteLine("Auto mode discovers broken package folders under Assets and matches them against folders in");
-        Console.WriteLine("Library/PackageCache and Packages, or managed .dll files with valid .dll.meta files.");
-        Console.WriteLine("Detected pairs show mode/match stats/samples and require confirmation before edits; choose");
-        Console.WriteLine("[d]ry-run to preview or [m]anual to enter all three paths manually.");
+        Console.WriteLine("Auto mode discovers broken package folders (Assets/Scripts/*, .asmdef folders, top-level");
+        Console.WriteLine("script folders) and broken .dll files anywhere under Assets (including Assets/Plugins),");
+        Console.WriteLine("each requiring a valid sibling .dll.meta. They are matched against package folders in");
+        Console.WriteLine("Library/PackageCache/* and Packages/* (their .cs scripts and any nested .dlls) and other");
+        Console.WriteLine("managed .dll files, ranked by exact Namespace.Class overlap and coverage of the broken source.");
+        Console.WriteLine("For each broken source the #1 best match is shown; answer y to accept, n to pick from a");
+        Console.WriteLine("numbered list of all matches (or enter a custom actual path), s to skip, a to accept all");
+        Console.WriteLine("remaining top matches, d to toggle dry-run preview, or m for manual 3-path entry.");
+        Console.WriteLine("The target Assets folder must still be confirmed before any files are modified.");
         Console.WriteLine();
         Console.WriteLine("Paths:");
         Console.WriteLine("  unityProjectPath       Unity project folder, or its Assets folder.");

@@ -61,25 +61,34 @@ PackageCorrector "C:\MyUnityProject\Assets"
 
 With no arguments, PackageCorrector checks the current working directory and its ancestors for a Unity project (a folder containing `Assets/` plus either `ProjectSettings/` or `Library/`). If one is found it suggests it and asks `Use this Unity project? [Y/n]`. Otherwise it prompts for a single **Unity project path**; you may enter either the project root or its `.../Assets` folder (the parent project folder is resolved automatically).
 
-PackageCorrector then auto-detects likely `(broken decompiled package -> actual package)` pairs:
+PackageCorrector then auto-detects broken package sources and ranks **all** matching actual package candidates for each one:
 
-- **Broken candidates** are decompiled package roots under `<project>/Assets`: immediate subfolders of `Assets/Scripts/` (if present), folders containing `.asmdef` files, or top-level script-containing folders under `Assets/` (skipping `Assets/Plugins`, which is treated as a real compiled `.dll` location unless matched as a package).
-- **Actual candidates** are folders under `Library/PackageCache/*` and `Packages/*`, plus compiled `.dll` files that have a valid sibling `<name>.dll.meta` under `Assets/`, `Packages/`, or `Library/PackageCache/` (`Library/ScriptAssemblies/` is ignored).
-- Matching uses **exact `(Namespace, ClassName)` overlap** (parsed from `.cs` files and `.dll` metadata) as the primary signal, so colliding bare names such as `System.Object` vs `UnityEngine.Object` never produce false matches. `.meta` filename overlap is only a secondary signal for folder-to-folder packages. Self-matches and pairs with zero Guid remappings are discarded.
+- **Broken sources** under `<project>/Assets`:
+  - **Decompiled script folders:** immediate subfolders of `Assets/Scripts/` (if present), folders containing `.asmdef` files, or top-level script-containing folders under `Assets/`. `Assets/Plugins` is still skipped as a folder candidate so individual DLLs inside it are not lumped together.
+  - **Compiled `.dll` files:** any `.dll` anywhere under `Assets/` (including `Assets/Plugins/**/*.dll`) that has a valid sibling `<name>.dll.meta` GUID. Their defined `(Namespace, ClassName)` types are read with `DllMetadataReader`.
+- **Actual package candidates:** folders under `Library/PackageCache/*` and `Packages/*` (their `.cs` types parsed with `CsParser` plus any `.dll` types inside them), and other `.dll` files with valid `.dll.meta` files under `Assets/`, `Packages/`, or `Library/PackageCache/` (`Library/ScriptAssemblies/` is ignored).
+- **Matching & ranking:** exact `(Namespace, ClassName)` overlap is required, so two types with different namespaces (e.g. `System.Object` vs `UnityEngine.Object`) never match. Candidates are ranked by exact match count (descending), then coverage against the **broken source's** script/type count (`matched / brokenCount`, so `Unity.TextMeshPro.dll` matching inside a larger `com.unity.ugui` package still scores high), then `.meta` filename overlap as a secondary signal for `Folder -> Folder`. Self-matches and candidates that produce zero remappings are discarded.
+- Supported auto-detected modes: `Folder -> Folder`, `Folder -> .dll`, `.dll -> Folder`, and `.dll -> .dll`.
 
-Every detected pair is shown with its broken path, actual path, mode (`Folder -> Folder` or `Folder -> .dll`), match statistics (e.g. `42/45 scripts matched (93.3%, 42 exact namespace+class matches)`), and up to 5 sample matched types. You then confirm each pair (or accept all at once):
+For each broken source with at least one match, the **#1 best match** is shown with the broken path, actual path, mode, match statistics (e.g. `42/45 scripts matched (93.3%, 42 exact namespace+class matches)` or `N/M types matched` for a broken `.dll`), and up to 5 sample matched type/script names:
 
 ```text
-Approve pair 1/2: .../Assets/Scripts/MyPkg -> .../Library/PackageCache/com.example.mypkg@1.0.0
-Choice [y]es / [n]o / [a]ll / [d]ry-run / [m]anual:
+  [1/2] Broken: .../Assets/Plugins/Unity.TextMeshPro.dll
+       #1 Best match: .../Library/PackageCache/com.unity.textmeshpro@3.0.6
+       Mode:   .dll -> Folder
+       Match:  3/12 types matched (25%, 3 exact namespace+class matches)
+       Samples: TMPro.TextMeshProUGUI, TMPro.TMP_FontAsset
+Is this the right match? [Y/n(choose from all matches)/s(kip)/a(ll)/d(ry-run)/m(anual)]:
 ```
 
-- `[y]es` / `[n]o` approve or reject the current pair.
-- `[a]ll` approves the current and all remaining pairs (applied together in one session).
-- `[d]ry-run` accepts the remaining pairs as a preview without writing any files.
-- `[m]anual` falls back to entering all three paths manually at any time.
+- `y` / Enter accepts the #1 best match for this broken source.
+- `n` shows a numbered list of **all** matching candidates (path, mode, match count/percentage, sample types). Type a number to pick the right one, or choose `[s]kip` / `[m]anual` (enter a custom actual package folder or `.dll` path for this broken source). If only one match existed, PackageCorrector says no other matches were found and offers `[s]kip` / `[m]anual`.
+- `s` skips this broken source and moves on.
+- `a` accepts the top match for this and all remaining broken sources (applied together in one session).
+- `d` toggles dry-run preview on/off (no files are modified while enabled).
+- `m` switches to manual 3-path entry at any time.
 
-If nothing is detected or no pair is approved, PackageCorrector falls back smoothly to manual 3-path entry. Before any edits, it shows the resolved `Assets` path and asks `Apply replacements inside '<project>/Assets'? [Y/n]` (with the same `[m]anual` option). All broken and actual package paths (including `.dll.meta` files) are excluded from being rewritten inside `Assets/`.
+If nothing is detected or no source is approved, PackageCorrector falls back smoothly to manual 3-path entry. Before any edits, it shows the resolved `Assets` path and asks `Apply replacements inside '<project>/Assets'? [Y/n]` (with the same `[m]anual` option). All selected broken and actual package paths (including `.dll.meta` files) are excluded from being rewritten inside `Assets/`.
 
 ### Manual interactive mode
 Choose `[m]anual` at any confirmation prompt (or fall back automatically) to enter all three paths in the classic style:
@@ -127,7 +136,7 @@ The test project is a zero-dependency console runner (no NuGet test frameworks):
 dotnet run --project PackageCorrector.Tests\PackageCorrector.Tests.csproj -c Release
 ```
 
-It covers RFC 1320 MD4 vectors, the known `TMPro.TextMeshProUGUI` Unity DLL `fileID` (`1453722849`), C# namespace/comment/string parsing, all mapping modes end-to-end, `--dry-run`, missing/invalid `.dll.meta` errors, and `PackageAutoDetector` (folder -> folder, folder -> `.dll`, namespace collision rejection, project-root resolution from `<project>` or `<project>/Assets`, interactive confirmation/rejection/manual/dry-run flows, and applying multiple pairs in one session).
+It covers RFC 1320 MD4 vectors, the known `TMPro.TextMeshProUGUI` Unity DLL `fileID` (`1453722849`), C# namespace/comment/string parsing, all mapping modes end-to-end, `--dry-run`, missing/invalid `.dll.meta` errors, and `PackageAutoDetector` (folder -> folder, folder -> `.dll`, namespace collision rejection, project-root resolution from `<project>` or `<project>/Assets`, interactive confirmation/rejection/manual/dry-run flows, applying multiple pairs in one session, broken `.dll -> Folder` detection, and ranked multi-candidate selection where the user rejects the top match and picks `#2` from the numbered list).
 
 ### Recovering ScriptableObject/asset script references in the Unity Editor
 After rewriting GUIDs/fileIDs, some already-serialized assets (especially `ScriptableObject` `.asset` files) can keep stale `m_Script` references until Unity reserializes them. Add this static editor class under `Assets/Editor/ResaveAllAssetsTool.cs` and run **Tools → Resave All Assets**:
