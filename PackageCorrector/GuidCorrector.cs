@@ -102,23 +102,78 @@ public static class GuidCorrector
         bool dryRun = false,
         IEnumerable<string>? excludedDirectories = null,
         Action<string>? onFileCorrected = null,
+        Action<string, string>? onError = null) =>
+        CorrectProject(
+            unityAssetsPath,
+            new CorrectionPlan(guidMap, []),
+            dryRun,
+            excludedDirectories,
+            onFileCorrected,
+            onError);
+
+    public static CorrectionResult CorrectProject(
+        string unityAssetsPath,
+        CorrectionPlan plan,
+        bool dryRun = false,
+        IEnumerable<string>? excludedPaths = null,
+        Action<string>? onFileCorrected = null,
         Action<string, string>? onError = null)
     {
-        if (guidMap.Count == 0)
+        ArgumentNullException.ThrowIfNull(plan);
+
+        if (plan.GuidMap.Count == 0 && plan.ScriptRules.Count == 0)
         {
             return new CorrectionResult(0, 0, 0, 0, 0);
         }
 
-        string[] excludedPrefixes = excludedDirectories?
-            .Where(static d => !string.IsNullOrWhiteSpace(d))
-            .Select(NormalizeDirectoryPrefix)
-            .Distinct(StringComparer.FromComparison(PathComparison))
-            .ToArray() ?? [];
+        var excludedPrefixList = new List<string>();
+        var excludedFiles = new HashSet<string>(StringComparer.FromComparison(PathComparison));
 
-        var lookupDict = new Dictionary<string, string>(guidMap, StringComparer.OrdinalIgnoreCase);
-        var lookup = lookupDict.GetAlternateLookup<ReadOnlySpan<char>>();
-        var searchValues = SearchValues.Create(lookupDict.Keys.ToArray(), StringComparison.OrdinalIgnoreCase);
-        int[] keyLengths = [.. lookupDict.Keys.Select(static k => k.Length).Distinct().OrderDescending()];
+        if (excludedPaths is not null)
+        {
+            foreach (string excludedPath in excludedPaths)
+            {
+                if (string.IsNullOrWhiteSpace(excludedPath))
+                {
+                    continue;
+                }
+
+                string fullPath = Path.GetFullPath(excludedPath);
+                if (Directory.Exists(fullPath))
+                {
+                    excludedPrefixList.Add(NormalizeDirectoryPrefix(fullPath));
+                }
+                else if (File.Exists(fullPath))
+                {
+                    excludedFiles.Add(fullPath);
+                }
+                else
+                {
+                    excludedPrefixList.Add(NormalizeDirectoryPrefix(fullPath));
+                }
+            }
+        }
+
+        string[] excludedPrefixes = excludedPrefixList
+            .Distinct(StringComparer.FromComparison(PathComparison))
+            .ToArray();
+
+        Dictionary<string, string>? lookupDict = null;
+        SearchValues<string>? searchValues = null;
+        Dictionary<string, string>.AlternateLookup<ReadOnlySpan<char>> lookup = default;
+        int[] keyLengths = [];
+
+        if (plan.GuidMap.Count > 0)
+        {
+            lookupDict = new Dictionary<string, string>(plan.GuidMap, StringComparer.OrdinalIgnoreCase);
+            lookup = lookupDict.GetAlternateLookup<ReadOnlySpan<char>>();
+            searchValues = SearchValues.Create(lookupDict.Keys.ToArray(), StringComparison.OrdinalIgnoreCase);
+            keyLengths = [.. lookupDict.Keys.Select(static k => k.Length).Distinct().OrderDescending()];
+        }
+
+        Dictionary<int, Dictionary<string, ScriptReferenceRule>>? scriptLookup = plan.ScriptRules.Count > 0
+            ? ScriptReferenceRewriter.BuildLookup(plan.ScriptRules)
+            : null;
 
         int filesScanned = 0;
         int filesModified = 0;
@@ -138,6 +193,11 @@ public static class GuidCorrector
             files,
             filePath =>
             {
+                if (excludedFiles.Count > 0 && excludedFiles.Contains(Path.GetFullPath(filePath)))
+                {
+                    return;
+                }
+
                 Interlocked.Increment(ref filesScanned);
 
                 try
@@ -151,7 +211,20 @@ public static class GuidCorrector
                     // Latin1 maps bytes 0x00-0xFF 1:1 to chars without BOM sniffing,
                     // preserving UTF-8 multi-byte sequences, BOMs, and line endings.
                     string content = Encoding.Latin1.GetString(rawBytes);
-                    string updated = ReplaceGuids(content, searchValues, lookup, keyLengths, out int replacements);
+                    string updated = content;
+                    int replacements = 0;
+
+                    if (scriptLookup is not null)
+                    {
+                        updated = ScriptReferenceRewriter.Rewrite(updated, scriptLookup, out int scriptReplacements);
+                        replacements += scriptReplacements;
+                    }
+
+                    if (lookupDict is not null)
+                    {
+                        updated = ReplaceGuids(updated, searchValues!, lookup, keyLengths, out int guidReplacements);
+                        replacements += guidReplacements;
+                    }
 
                     if (replacements == 0)
                     {
@@ -174,7 +247,7 @@ public static class GuidCorrector
                 }
             });
 
-        return new CorrectionResult(guidMap.Count, filesScanned, filesModified, totalReplacements, filesSkippedWithErrors);
+        return new CorrectionResult(plan.MappingCount, filesScanned, filesModified, totalReplacements, filesSkippedWithErrors);
     }
 
     public static string ReplaceGuids(
@@ -302,7 +375,7 @@ public static class GuidCorrector
         return grouped;
     }
 
-    private static void TryAddMapping(
+    internal static void TryAddMapping(
         Dictionary<string, string> guidMap,
         string relativePath,
         string incorrectGuid,
@@ -401,7 +474,7 @@ public static class GuidCorrector
         return totalRead;
     }
 
-    private static IEnumerable<string> EnumerateFilesSafe(
+    internal static IEnumerable<string> EnumerateFilesSafe(
         string rootPath,
         string[] excludedDirPrefixes,
         Action<string, string>? onError,

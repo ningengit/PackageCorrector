@@ -1,0 +1,608 @@
+using System.Globalization;
+using System.Text;
+using PackageCorrector;
+
+namespace PackageCorrector.Tests;
+
+internal static class Program
+{
+    private static int _passed;
+    private static int _failed;
+
+    public static int Main()
+    {
+        Run("MD4 RFC 1320 test vectors", TestMd4Rfc1320Vectors);
+        Run("Unity DLL fileID known vector", TestUnityFileIdKnownVector);
+        Run("C# parser namespaces/comments/strings", TestCsParser);
+        Run("Folder -> Folder two-pass mapping unchanged", TestFolderToFolderEndToEnd);
+        Run("Folder -> .dll end-to-end", TestFolderToDllEndToEnd);
+        Run(".dll -> Folder end-to-end", TestDllToFolderEndToEnd);
+        Run(".dll -> .dll end-to-end", TestDllToDllEndToEnd);
+        Run("--dry-run does not modify files", TestDryRun);
+        Run("Missing/invalid .dll.meta fails with exit code 1", TestMissingOrInvalidMeta);
+        Run("DLL type matching fallback and ambiguity", TestDllTypeMatchingFallbackAndAmbiguity);
+
+        Console.WriteLine();
+        Console.WriteLine($"Passed: {_passed}, Failed: {_failed}");
+        return _failed == 0 ? 0 : 1;
+    }
+
+    private static void Run(string name, Action test)
+    {
+        try
+        {
+            test();
+            _passed++;
+            Console.WriteLine($"PASS: {name}");
+        }
+        catch (Exception ex)
+        {
+            _failed++;
+            Console.WriteLine($"FAIL: {name}");
+            Console.WriteLine($"      {ex.Message.Replace("\n", "\n      ")}");
+        }
+    }
+
+    private static void TestMd4Rfc1320Vectors()
+    {
+        (string Input, string ExpectedHex)[] vectors =
+        [
+            ("", "31d6cfe0d16ae931b73c59d7e0c089c0"),
+            ("a", "bde52cb31de33e46245e05fbdbd6fb24"),
+            ("abc", "a448017aaf21d8525fc10ae87aa6729d"),
+            ("message digest", "d9130a8164549fe818874806e1c7014b"),
+            ("abcdefghijklmnopqrstuvwxyz", "d79e1c308aa5bbcdeea8ed63df412da9"),
+            ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", "043f8582f241db351ce627e153e7f0e4"),
+            ("12345678901234567890123456789012345678901234567890123456789012345678901234567890", "e33b4ddc9c38f2199c3e7b164fcc0536"),
+        ];
+
+        foreach ((string input, string expectedHex) in vectors)
+        {
+            byte[] hash = Md4.HashData(Encoding.ASCII.GetBytes(input));
+            AssertEqual(expectedHex, Convert.ToHexString(hash).ToLowerInvariant(), $"MD4('{input}')");
+        }
+
+        // Cross-check the two-block padding path (length exactly in the 56..63 byte range).
+        byte[] fiftySix = Md4.HashData(Encoding.ASCII.GetBytes(new string('a', 56)));
+        AssertEqual(16, fiftySix.Length, "MD4 digest length");
+    }
+
+    private static void TestUnityFileIdKnownVector()
+    {
+        // Real Unity prefabs reference TextMeshProUGUI from a .dll as fileID 1453722849.
+        AssertEqual(1453722849, UnityFileId.ComputeDllFileId("TMPro", "TextMeshProUGUI"), "TMPro.TextMeshProUGUI fileID");
+        AssertEqual(
+            UnityFileId.ComputeDllFileId(string.Empty, "GlobalThing"),
+            UnityFileId.ComputeDllFileId(null, "GlobalThing"),
+            "null and empty namespace should hash identically");
+    }
+
+    private static void TestCsParser()
+    {
+        const string source = """
+            // namespace Fake { class InventoryPanel { } }
+            /* namespace Fake2 { class Wrong { } } */
+            namespace Game.UI;
+            public sealed class Helper { }
+            [System.Serializable]
+            public class InventoryPanel : Base
+            {
+                private const string Text = "namespace InsideString { class Nope { } }";
+                private const char Brace = '}';
+            }
+            """;
+
+        CsTypeDeclaration? resolved = CsParser.ResolveScriptType("InventoryPanel.cs", source, out bool matchesFileName);
+        AssertTrue(matchesFileName, "filename match preferred");
+        AssertTrue(resolved is not null, "type resolved");
+        AssertEqual("Game.UI", resolved!.Namespace, "file-scoped namespace");
+        AssertEqual("InventoryPanel", resolved.Name, "preferred class name");
+
+        const string blockSource = """
+            namespace A.B
+            {
+                public partial class Foo<T> where T : class
+                {
+                    private class Nested { }
+                }
+
+                namespace C
+                {
+                    class Inner { }
+                }
+            }
+            """;
+
+        List<CsTypeDeclaration> blockTypes = CsParser.ParseTypes(blockSource);
+        AssertTrue(blockTypes.Any(t => t is { Namespace: "A.B", Name: "Foo" }), "block-scoped namespace type");
+        AssertTrue(blockTypes.Any(t => t is { Namespace: "A.B.C", Name: "Inner" }), "nested block namespace type");
+        AssertTrue(blockTypes.All(t => t.Name != "Nested"), "nested type ignored");
+
+        List<CsTypeDeclaration> globalTypes = CsParser.ParseTypes("public class GlobalThing { }");
+        AssertEqual(1, globalTypes.Count, "global namespace type count");
+        AssertEqual(string.Empty, globalTypes[0].Namespace, "global namespace");
+        AssertEqual("GlobalThing", globalTypes[0].Name, "global type name");
+    }
+
+    private static void TestFolderToFolderEndToEnd()
+    {
+        string root = CreateTempDir();
+        try
+        {
+            string assets = Path.Combine(root, "Assets");
+            string incorrectFolder = Path.Combine(root, "DecompiledPackage");
+            string correctFolder = Path.Combine(root, "ActualPackage");
+            Directory.CreateDirectory(assets);
+            Directory.CreateDirectory(Path.Combine(incorrectFolder, "Runtime"));
+            Directory.CreateDirectory(Path.Combine(incorrectFolder, "Moved"));
+            Directory.CreateDirectory(Path.Combine(correctFolder, "Runtime"));
+
+            const string exactOldGuid = "10101010101010101010101010101010";
+            const string exactNewGuid = "20202020202020202020202020202020";
+            const string fallbackOldGuid = "30303030303030303030303030303030";
+            const string fallbackNewGuid = "40404040404040404040404040404040";
+
+            // Exact relative path match.
+            WriteMeta(Path.Combine(incorrectFolder, "Runtime", "Bar.cs.meta"), exactOldGuid);
+            WriteMeta(Path.Combine(correctFolder, "Runtime", "Bar.cs.meta"), exactNewGuid);
+
+            // Unique bare filename fallback despite different folders.
+            WriteMeta(Path.Combine(incorrectFolder, "Moved", "Foo.cs.meta"), fallbackOldGuid);
+            WriteMeta(Path.Combine(correctFolder, "Runtime", "Foo.cs.meta"), fallbackNewGuid);
+
+            string assetPath = Path.Combine(assets, "Data.asset");
+            string original =
+                "first: {fileID: 11500000, guid: " + exactOldGuid + ", type: 3}\n" +
+                "second: {fileID: 11500000, guid: " + fallbackOldGuid + ", type: 3}\n";
+            File.WriteAllText(assetPath, original);
+
+            (int exitCode, _, string stderr) = RunApp(incorrectFolder, correctFolder, assets);
+            AssertEqual(0, exitCode, $"exit code (stderr: {stderr})");
+
+            string expected =
+                "first: {fileID: 11500000, guid: " + exactNewGuid + ", type: 3}\n" +
+                "second: {fileID: 11500000, guid: " + fallbackNewGuid + ", type: 3}\n";
+            AssertEqual(expected, File.ReadAllText(assetPath), "folder -> folder GUID replacement");
+        }
+        finally
+        {
+            DeleteTempDir(root);
+        }
+    }
+
+    private static void TestFolderToDllEndToEnd()
+    {
+        string root = CreateTempDir();
+        try
+        {
+            string assets = Path.Combine(root, "Assets");
+            string incorrectFolder = Path.Combine(root, "DecompiledPackage");
+            string scriptsFolder = Path.Combine(incorrectFolder, "Scripts");
+            Directory.CreateDirectory(assets);
+            Directory.CreateDirectory(scriptsFolder);
+
+            const string csGuid = "11111111111111111111111111111111";
+            const string inventoryGuid = "22222222222222222222222222222222";
+            const string globalGuid = "33333333333333333333333333333333";
+            const string settingsGuid = "44444444444444444444444444444444";
+            const string dllGuid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+            WriteScript(scriptsFolder, "TextMeshProUGUI", csGuid, """
+                using UnityEngine;
+                // namespace Fake { class TextMeshProUGUI { } }
+                namespace TMPro
+                {
+                    public class TextMeshProUGUI : MonoBehaviour
+                    {
+                        private const string Text = "namespace InsideString { class Nope { } }";
+                    }
+                }
+                """);
+
+            WriteScript(scriptsFolder, "InventoryPanel", inventoryGuid, """
+                namespace Game.UI;
+                public sealed class InventoryPanel : MonoBehaviour
+                {
+                }
+                """);
+
+            WriteScript(scriptsFolder, "GlobalThing", globalGuid, """
+                public class GlobalThing
+                {
+                }
+                """);
+
+            WriteScript(scriptsFolder, "SettingsAsset", settingsGuid, """
+                namespace Game.UI
+                {
+                    [System.Serializable]
+                    public class SettingsAsset : ScriptableObject { }
+                }
+                """);
+
+            string dllPath = Path.Combine(root, "ActualPackage", "Fixture.dll");
+            CopyFixtureDll(dllPath, dllGuid);
+
+            string excludedSource = Path.Combine(incorrectFolder, "DoNotRewrite.txt");
+            File.WriteAllText(excludedSource, $"m_Script: {{fileID: 11500000, guid: {csGuid}, type: 3}}\n");
+
+            string prefabPath = Path.Combine(assets, "Prefab.prefab");
+            string prefabText =
+                "m_Script: {fileID: 11500000, guid: " + csGuid + ", type: 3}\r\n" +
+                "m_Inventory: {fileID: 11500000,guid: " + inventoryGuid + ", type: 3}\r\n" +
+                "m_Global: {  fileID:   11500000 ,  guid:   " + globalGuid + " , type: 3}\r\n" +
+                "m_Unrelated: {fileID: 11500000, guid: 99999999999999999999999999999999, type: 3}\r\n";
+            File.WriteAllText(prefabPath, prefabText, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+
+            string settingsPath = Path.Combine(assets, "Settings.asset");
+            string settingsText = "m_Script: {fileID: 11500000, guid: " + settingsGuid + ", type: 3}\n";
+            File.WriteAllText(settingsPath, settingsText);
+
+            string binaryPath = Path.Combine(assets, "Binary", "blob.bin");
+            Directory.CreateDirectory(Path.GetDirectoryName(binaryPath)!);
+            byte[] binaryOriginal =
+            [
+                0x00, 0x01, 0x02, 0x03,
+                .. Encoding.ASCII.GetBytes($"{{fileID: 11500000, guid: {csGuid}, type: 3}}\n"),
+            ];
+            File.WriteAllBytes(binaryPath, binaryOriginal);
+
+            (int exitCode, _, string stderr) = RunApp(incorrectFolder, dllPath, assets);
+            AssertEqual(0, exitCode, $"exit code (stderr: {stderr})");
+
+            string tmpFileId = UnityFileId.ComputeDllFileId("TMPro", "TextMeshProUGUI").ToString(CultureInfo.InvariantCulture);
+            string inventoryFileId = UnityFileId.ComputeDllFileId("Game.UI", "InventoryPanel").ToString(CultureInfo.InvariantCulture);
+            string globalFileId = UnityFileId.ComputeDllFileId(string.Empty, "GlobalThing").ToString(CultureInfo.InvariantCulture);
+
+            string expectedPrefab =
+                "m_Script: {fileID: " + tmpFileId + ", guid: " + dllGuid + ", type: 3}\r\n" +
+                "m_Inventory: {fileID: " + inventoryFileId + ",guid: " + dllGuid + ", type: 3}\r\n" +
+                "m_Global: {  fileID:   " + globalFileId + " ,  guid:   " + dllGuid + " , type: 3}\r\n" +
+                "m_Unrelated: {fileID: 11500000, guid: 99999999999999999999999999999999, type: 3}\r\n";
+            AssertFileHasUtf8BomAndText(prefabPath, expectedPrefab);
+
+            string settingsFileId = UnityFileId.ComputeDllFileId("Game.UI", "SettingsAsset").ToString(CultureInfo.InvariantCulture);
+            string expectedSettings = "m_Script: {fileID: " + settingsFileId + ", guid: " + dllGuid + ", type: 3}\n";
+            AssertEqual(expectedSettings, File.ReadAllText(settingsPath), "ScriptableObject asset m_Script");
+            AssertBytesEqual(binaryOriginal, File.ReadAllBytes(binaryPath), "binary file must be skipped");
+            AssertEqual(
+                $"m_Script: {{fileID: 11500000, guid: {csGuid}, type: 3}}\n",
+                File.ReadAllText(excludedSource),
+                "excluded source package file must not be rewritten");
+        }
+        finally
+        {
+            DeleteTempDir(root);
+        }
+    }
+
+    private static void TestDllToFolderEndToEnd()
+    {
+        string root = CreateTempDir();
+        try
+        {
+            string assets = Path.Combine(root, "Assets");
+            string brokenDll = Path.Combine(root, "BrokenPackage", "Fixture.dll");
+            string correctFolder = Path.Combine(root, "CorrectPackage");
+            string scriptsFolder = Path.Combine(correctFolder, "Scripts");
+            Directory.CreateDirectory(assets);
+            Directory.CreateDirectory(scriptsFolder);
+
+            const string brokenDllGuid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            const string inventoryGuid = "55555555555555555555555555555555";
+            const string globalGuid = "66666666666666666666666666666666";
+            const string legacyGuid = "77777777777777777777777777777777";
+
+            CopyFixtureDll(brokenDll, brokenDllGuid);
+
+            WriteScript(scriptsFolder, "InventoryPanel", inventoryGuid, """
+                namespace Game.UI;
+                public sealed class InventoryPanel { }
+                """);
+
+            WriteScript(scriptsFolder, "GlobalThing", globalGuid, """
+                public class GlobalThing { }
+                """);
+
+            WriteScript(scriptsFolder, "BrokenDllOnly", legacyGuid, """
+                namespace Game.Legacy
+                {
+                    public sealed class BrokenDllOnly { }
+                }
+                """);
+
+            string excludedSource = Path.Combine(correctFolder, "DoNotRewrite.txt");
+            string inventoryFileId = UnityFileId.ComputeDllFileId("Game.UI", "InventoryPanel").ToString(CultureInfo.InvariantCulture);
+            File.WriteAllText(excludedSource, $"m_Script: {{fileID: {inventoryFileId}, guid: {brokenDllGuid}, type: 3}}\n");
+
+            string prefabPath = Path.Combine(assets, "Prefab.prefab");
+            string globalFileId = UnityFileId.ComputeDllFileId(string.Empty, "GlobalThing").ToString(CultureInfo.InvariantCulture);
+            string legacyFileId = UnityFileId.ComputeDllFileId("Game.Legacy", "BrokenDllOnly").ToString(CultureInfo.InvariantCulture);
+            string prefabText =
+                "m_Script: {fileID: " + inventoryFileId + ", guid: " + brokenDllGuid + ", type: 3}\n" +
+                "m_Global: {fileID: " + globalFileId + ", guid: " + brokenDllGuid + ", type: 3}\n" +
+                "m_Legacy: { fileID: " + legacyFileId + " , guid: " + brokenDllGuid + " , type: 3}\n" +
+                "m_UnknownFileId: {fileID: 12345, guid: " + brokenDllGuid + ", type: 3}\n";
+            File.WriteAllText(prefabPath, prefabText);
+
+            (int exitCode, _, string stderr) = RunApp(brokenDll, correctFolder, assets);
+            AssertEqual(0, exitCode, $"exit code (stderr: {stderr})");
+
+            string expectedPrefab =
+                "m_Script: {fileID: 11500000, guid: " + inventoryGuid + ", type: 3}\n" +
+                "m_Global: {fileID: 11500000, guid: " + globalGuid + ", type: 3}\n" +
+                "m_Legacy: { fileID: 11500000 , guid: " + legacyGuid + " , type: 3}\n" +
+                "m_UnknownFileId: {fileID: 12345, guid: " + brokenDllGuid + ", type: 3}\n";
+            AssertEqual(expectedPrefab, File.ReadAllText(prefabPath), ".dll -> Folder rewrites");
+            AssertEqual(
+                $"m_Script: {{fileID: {inventoryFileId}, guid: {brokenDllGuid}, type: 3}}\n",
+                File.ReadAllText(excludedSource),
+                "excluded correct package file must not be rewritten");
+        }
+        finally
+        {
+            DeleteTempDir(root);
+        }
+    }
+
+    private static void TestDllToDllEndToEnd()
+    {
+        string root = CreateTempDir();
+        try
+        {
+            string assets = Path.Combine(root, "Assets");
+            string plugins = Path.Combine(assets, "Plugins");
+            Directory.CreateDirectory(plugins);
+
+            const string brokenDllGuid = "cccccccccccccccccccccccccccccccc";
+            const string correctDllGuid = "dddddddddddddddddddddddddddddddd";
+
+            string brokenDll = Path.Combine(plugins, "Broken.dll");
+            string correctDll = Path.Combine(root, "ActualPackage", "Fixture.dll");
+            CopyFixtureDll(brokenDll, brokenDllGuid);
+            CopyFixtureDll(correctDll, correctDllGuid);
+
+            string prefabPath = Path.Combine(assets, "Prefab.prefab");
+            string prefabText =
+                "m_Script: {fileID: 1453722849, guid: " + brokenDllGuid + ", type: 3}\n" +
+                "m_Plain: " + brokenDllGuid + "\n";
+            File.WriteAllText(prefabPath, prefabText);
+
+            byte[] brokenDllBefore = File.ReadAllBytes(brokenDll);
+            string brokenMetaPath = brokenDll + ".meta";
+            string brokenMetaBefore = File.ReadAllText(brokenMetaPath);
+
+            (int exitCode, _, string stderr) = RunApp(brokenDll, correctDll, assets);
+            AssertEqual(0, exitCode, $"exit code (stderr: {stderr})");
+
+            string expectedPrefab =
+                "m_Script: {fileID: 1453722849, guid: " + correctDllGuid + ", type: 3}\n" +
+                "m_Plain: " + correctDllGuid + "\n";
+            AssertEqual(expectedPrefab, File.ReadAllText(prefabPath), ".dll -> .dll plain GUID mapping");
+            AssertBytesEqual(brokenDllBefore, File.ReadAllBytes(brokenDll), "source .dll must not be modified");
+            AssertEqual(brokenMetaBefore, File.ReadAllText(brokenMetaPath), "source .dll.meta must be excluded");
+        }
+        finally
+        {
+            DeleteTempDir(root);
+        }
+    }
+
+    private static void TestDryRun()
+    {
+        string root = CreateTempDir();
+        try
+        {
+            string assets = Path.Combine(root, "Assets");
+            string scriptsFolder = Path.Combine(root, "Package", "Scripts");
+            Directory.CreateDirectory(assets);
+            Directory.CreateDirectory(scriptsFolder);
+
+            const string csGuid = "12121212121212121212121212121212";
+            const string dllGuid = "abababababababababababababababab";
+            WriteScript(scriptsFolder, "GlobalThing", csGuid, "public class GlobalThing { }\n");
+            string dllPath = Path.Combine(root, "ActualPackage", "Fixture.dll");
+            CopyFixtureDll(dllPath, dllGuid);
+
+            string prefabPath = Path.Combine(assets, "Prefab.prefab");
+            string original = $"m_Script: {{fileID: 11500000, guid: {csGuid}, type: 3}}\n";
+            File.WriteAllText(prefabPath, original);
+
+            (int exitCode, string stdout, string stderr) = RunApp("--dry-run", Path.Combine(root, "Package"), dllPath, assets);
+            AssertEqual(0, exitCode, $"exit code (stderr: {stderr})");
+            AssertEqual(original, File.ReadAllText(prefabPath), "--dry-run must not write changes");
+            AssertTrue(stdout.Contains("[Dry Run] Would correct:", StringComparison.Ordinal), "dry run output");
+            AssertTrue(stdout.Contains("Files matched: 1", StringComparison.Ordinal), "dry run matched count");
+        }
+        finally
+        {
+            DeleteTempDir(root);
+        }
+    }
+
+    private static void TestMissingOrInvalidMeta()
+    {
+        string root = CreateTempDir();
+        try
+        {
+            string assets = Path.Combine(root, "Assets");
+            string correctFolder = Path.Combine(root, "CorrectPackage");
+            Directory.CreateDirectory(assets);
+            Directory.CreateDirectory(correctFolder);
+
+            string dllWithoutMeta = Path.Combine(root, "MissingMeta", "Fixture.dll");
+            Directory.CreateDirectory(Path.GetDirectoryName(dllWithoutMeta)!);
+            File.Copy(FixtureDllPath, dllWithoutMeta, overwrite: true);
+
+            (int exitCode, _, string stderr) = RunApp(dllWithoutMeta, correctFolder, assets);
+            AssertEqual(1, exitCode, "missing .dll.meta exit code");
+            AssertTrue(stderr.Contains(".dll.meta", StringComparison.OrdinalIgnoreCase), $"missing meta error message: {stderr}");
+
+            string invalidMetaDll = Path.Combine(root, "InvalidMeta", "Fixture.dll");
+            Directory.CreateDirectory(Path.GetDirectoryName(invalidMetaDll)!);
+            File.Copy(FixtureDllPath, invalidMetaDll, overwrite: true);
+            File.WriteAllText(invalidMetaDll + ".meta", "fileFormatVersion: 2\nguid: not-a-valid-guid\n");
+
+            (exitCode, _, stderr) = RunApp(correctFolder, invalidMetaDll, assets);
+            AssertEqual(1, exitCode, "invalid .dll.meta exit code");
+            AssertTrue(stderr.Contains(".dll.meta", StringComparison.OrdinalIgnoreCase), $"invalid meta error message: {stderr}");
+
+            string missingDll = Path.Combine(root, "MissingDll", "DoesNotExist.dll");
+            (exitCode, _, stderr) = RunApp(missingDll, correctFolder, assets);
+            AssertEqual(1, exitCode, "missing .dll exit code");
+            AssertTrue(stderr.Contains("DLL", StringComparison.OrdinalIgnoreCase), $"missing dll error message: {stderr}");
+        }
+        finally
+        {
+            DeleteTempDir(root);
+        }
+    }
+
+    private static void TestDllTypeMatchingFallbackAndAmbiguity()
+    {
+        string root = CreateTempDir();
+        try
+        {
+            string scriptsFolder = Path.Combine(root, "Scripts");
+            Directory.CreateDirectory(scriptsFolder);
+
+            const string fallbackGuid = "34343434343434343434343434343434";
+            const string ambiguousGuid = "56565656565656565656565656565656";
+            WriteScript(scriptsFolder, "FallbackUnique", fallbackGuid, """
+                namespace Wrong.Namespace;
+                public sealed class FallbackUnique { }
+                """);
+            WriteScript(scriptsFolder, "AmbiguousName", ambiguousGuid, """
+                namespace Game.UI
+                {
+                    public sealed class AmbiguousName { }
+                }
+                """);
+
+            string dllPath = Path.Combine(root, "ActualPackage", "Fixture.dll");
+            CopyFixtureDll(dllPath, "abababababababababababababababab");
+
+            AssertTrue(PackageInput.TryResolve(scriptsFolder, out PackageInput? incorrect, out string? error), error ?? "resolve folder");
+            AssertTrue(PackageInput.TryResolve(dllPath, out PackageInput? correct, out error), error ?? "resolve dll");
+
+            var warnings = new List<string>();
+            CorrectionPlan plan = CorrectionPlanner.BuildPlan(
+                incorrect!,
+                correct!,
+                onWarning: warnings.Add);
+
+            AssertEqual(1, plan.ScriptRules.Count, "only the unique-name fallback should be mapped");
+            ScriptReferenceRule rule = plan.ScriptRules[0];
+            AssertEqual(11500000, rule.OldFileId, "fallback old fileID");
+            AssertEqual(fallbackGuid, rule.OldGuid, "fallback old guid");
+            AssertEqual(
+                UnityFileId.ComputeDllFileId("Game.Real", "FallbackUnique"),
+                rule.NewFileId,
+                "fallback uses the matched DLL namespace");
+            AssertTrue(warnings.Any(w => w.Contains("Ambiguous", StringComparison.Ordinal)), "ambiguous warning emitted");
+        }
+        finally
+        {
+            DeleteTempDir(root);
+        }
+    }
+
+    private static string FixtureDllPath => typeof(GlobalThing).Assembly.Location;
+
+    private static void WriteScript(string directory, string name, string guid, string source)
+    {
+        string csPath = Path.Combine(directory, name + ".cs");
+        File.WriteAllText(csPath, source);
+        WriteMeta(csPath + ".meta", guid);
+    }
+
+    private static void CopyFixtureDll(string destinationDllPath, string guid)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(destinationDllPath)!);
+        File.Copy(FixtureDllPath, destinationDllPath, overwrite: true);
+        WriteMeta(destinationDllPath + ".meta", guid);
+    }
+
+    private static void WriteMeta(string metaPath, string guid)
+    {
+        File.WriteAllText(metaPath, "fileFormatVersion: 2\nguid: " + guid + "\n");
+    }
+
+    private static string CreateTempDir()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "PackageCorrectorTests_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    private static void DeleteTempDir(string dir)
+    {
+        try
+        {
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private static (int ExitCode, string StdOut, string StdErr) RunApp(params string[] args)
+    {
+        TextWriter originalOut = Console.Out;
+        TextWriter originalError = Console.Error;
+        var outWriter = new StringWriter();
+        var errorWriter = new StringWriter();
+
+        try
+        {
+            Console.SetOut(outWriter);
+            Console.SetError(errorWriter);
+            int exitCode = PackageCorrectorApp.Run(args);
+            return (exitCode, outWriter.ToString(), errorWriter.ToString());
+        }
+        finally
+        {
+            Console.SetOut(originalOut);
+            Console.SetError(originalError);
+        }
+    }
+
+    private static void AssertFileHasUtf8BomAndText(string path, string expectedText)
+    {
+        byte[] bytes = File.ReadAllBytes(path);
+        byte[] preamble = Encoding.UTF8.GetPreamble();
+        AssertTrue(bytes.AsSpan().StartsWith(preamble), "UTF-8 BOM preserved");
+        string actual = Encoding.UTF8.GetString(bytes, preamble.Length, bytes.Length - preamble.Length);
+        AssertEqual(expectedText, actual, "file content (including BOM and line endings)");
+    }
+
+    private static void AssertBytesEqual(byte[] expected, byte[] actual, string message)
+    {
+        if (!expected.AsSpan().SequenceEqual(actual))
+        {
+            throw new Exception($"{message}: byte arrays differ");
+        }
+    }
+
+    private static void AssertTrue(bool condition, string message)
+    {
+        if (!condition)
+        {
+            throw new Exception($"Assertion failed: {message}");
+        }
+    }
+
+    private static void AssertEqual<T>(T expected, T actual, string message)
+    {
+        if (!EqualityComparer<T>.Default.Equals(expected, actual))
+        {
+            throw new Exception($"{message}: expected <{expected}>, actual <{actual}>");
+        }
+    }
+}
