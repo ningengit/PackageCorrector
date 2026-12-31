@@ -47,6 +47,13 @@ namespace Game.Other
     }
 }
 
+namespace UnityEngine
+{
+    public sealed class Object
+    {
+    }
+}
+
 public sealed class GlobalThing
 {
 }

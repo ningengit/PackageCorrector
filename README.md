@@ -43,18 +43,52 @@ Prebuilt standalone Native AOT binaries (no .NET runtime required) for Windows, 
 
 ## Usage
 
-### Interactive mode
-Run the executable (or via `dotnet run --project PackageCorrector`) and paste the three paths when prompted:
+### Invocation modes
+
+| Arguments | Mode |
+| --- | --- |
+| 0 args (`PackageCorrector`) | Interactive auto mode: detects the Unity project from the current directory or an ancestor, or prompts for one project path. |
+| 1 arg (`PackageCorrector <unityProjectPath> [--dry-run]`) | Auto-detect package pairs for that Unity project (its `Assets` folder is also accepted). |
+| 3 args (`PackageCorrector <broken> <actual> <assets> [--dry-run]`) | Explicit non-interactive mode for scripts/automation, unchanged. |
+
+### Interactive auto mode (0 or 1 args)
 
 ```sh
 PackageCorrector
+PackageCorrector "C:\MyUnityProject"
+PackageCorrector "C:\MyUnityProject\Assets"
 ```
+
+With no arguments, PackageCorrector checks the current working directory and its ancestors for a Unity project (a folder containing `Assets/` plus either `ProjectSettings/` or `Library/`). If one is found it suggests it and asks `Use this Unity project? [Y/n]`. Otherwise it prompts for a single **Unity project path**; you may enter either the project root or its `.../Assets` folder (the parent project folder is resolved automatically).
+
+PackageCorrector then auto-detects likely `(broken decompiled package -> actual package)` pairs:
+
+- **Broken candidates** are decompiled package roots under `<project>/Assets`: immediate subfolders of `Assets/Scripts/` (if present), folders containing `.asmdef` files, or top-level script-containing folders under `Assets/` (skipping `Assets/Plugins`, which is treated as a real compiled `.dll` location unless matched as a package).
+- **Actual candidates** are folders under `Library/PackageCache/*` and `Packages/*`, plus compiled `.dll` files that have a valid sibling `<name>.dll.meta` under `Assets/`, `Packages/`, or `Library/PackageCache/` (`Library/ScriptAssemblies/` is ignored).
+- Matching uses **exact `(Namespace, ClassName)` overlap** (parsed from `.cs` files and `.dll` metadata) as the primary signal, so colliding bare names such as `System.Object` vs `UnityEngine.Object` never produce false matches. `.meta` filename overlap is only a secondary signal for folder-to-folder packages. Self-matches and pairs with zero Guid remappings are discarded.
+
+Every detected pair is shown with its broken path, actual path, mode (`Folder -> Folder` or `Folder -> .dll`), match statistics (e.g. `42/45 scripts matched (93.3%, 42 exact namespace+class matches)`), and up to 5 sample matched types. You then confirm each pair (or accept all at once):
+
+```text
+Approve pair 1/2: .../Assets/Scripts/MyPkg -> .../Library/PackageCache/com.example.mypkg@1.0.0
+Choice [y]es / [n]o / [a]ll / [d]ry-run / [m]anual:
+```
+
+- `[y]es` / `[n]o` approve or reject the current pair.
+- `[a]ll` approves the current and all remaining pairs (applied together in one session).
+- `[d]ry-run` accepts the remaining pairs as a preview without writing any files.
+- `[m]anual` falls back to entering all three paths manually at any time.
+
+If nothing is detected or no pair is approved, PackageCorrector falls back smoothly to manual 3-path entry. Before any edits, it shows the resolved `Assets` path and asks `Apply replacements inside '<project>/Assets'? [Y/n]` (with the same `[m]anual` option). All broken and actual package paths (including `.dll.meta` files) are excluded from being rewritten inside `Assets/`.
+
+### Manual interactive mode
+Choose `[m]anual` at any confirmation prompt (or fall back automatically) to enter all three paths in the classic style:
 
 - **DecompiledPackagePath**: Decompiled package folder (usually `\Assets\Scripts\[Package]`) **or** a `.dll` file (with its sibling `.dll.meta`).
 - **ActualPackagePath**: Real package folder (usually `\Library\PackageCache\[Package]`) **or** a `.dll` file (with its sibling `.dll.meta`).
 - **UnityProjectPath**: Path to the Unity project's `Assets` folder (`\Assets`, must be a directory).
 
-### Command-line mode
+### Explicit command-line mode (3 args)
 Pass all three paths directly as arguments (add `--dry-run` to preview changes without modifying any files). The first two paths may be folders or `.dll` files; the third must be the Unity `Assets` folder:
 
 ```sh
@@ -93,7 +127,7 @@ The test project is a zero-dependency console runner (no NuGet test frameworks):
 dotnet run --project PackageCorrector.Tests\PackageCorrector.Tests.csproj -c Release
 ```
 
-It covers RFC 1320 MD4 vectors, the known `TMPro.TextMeshProUGUI` Unity DLL `fileID` (`1453722849`), C# namespace/comment/string parsing, all mapping modes end-to-end, `--dry-run`, and missing/invalid `.dll.meta` errors.
+It covers RFC 1320 MD4 vectors, the known `TMPro.TextMeshProUGUI` Unity DLL `fileID` (`1453722849`), C# namespace/comment/string parsing, all mapping modes end-to-end, `--dry-run`, missing/invalid `.dll.meta` errors, and `PackageAutoDetector` (folder -> folder, folder -> `.dll`, namespace collision rejection, project-root resolution from `<project>` or `<project>/Assets`, interactive confirmation/rejection/manual/dry-run flows, and applying multiple pairs in one session).
 
 ### Recovering ScriptableObject/asset script references in the Unity Editor
 After rewriting GUIDs/fileIDs, some already-serialized assets (especially `ScriptableObject` `.asset` files) can keep stale `m_Script` references until Unity reserializes them. Add this static editor class under `Assets/Editor/ResaveAllAssetsTool.cs` and run **Tools → Resave All Assets**:
@@ -117,9 +151,31 @@ public static class ResaveAllAssetsTool
 ```
 
 ### Build & Publish
+
+The main `PackageCorrector` project is configured for Native AOT with:
+
+- `<PublishAot>true</PublishAot>` and `<InvariantGlobalization>true</InvariantGlobalization>` (no `libicu` runtime dependency on Linux, smaller binaries)
+- `<StripSymbols>true</StripSymbols>` and `<OptimizationPreference>Speed</OptimizationPreference>`
+- Zero external NuGet packages and full trim/AOT compatibility
+
+`PackageCorrector.Tests` stays a normal non-AOT console runner so it can reference and exercise the main project.
+
 ```sh
 dotnet build PackageCorrector.sln -c Release
-dotnet publish PackageCorrector/PackageCorrector.csproj -c Release -r <rid> -o publish
+
+dotnet publish PackageCorrector/PackageCorrector.csproj -c Release -r <rid> \
+  -p:DebugType=none -p:DebugSymbols=false -p:StripSymbols=true -o publish
 ```
 
 Supported RIDs: `win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`, `osx-x64`, `osx-arm64`.
+
+### CI / Releases
+
+The GitHub Actions workflow (`.github/workflows/release.yml`) builds Native AOT binaries for all six targets on native runners (`windows-latest`, `windows-11-arm`, `ubuntu-latest`, `ubuntu-24.04-arm`, `macos-15-intel`, `macos-15`), installs `clang`/`zlib1g-dev` on Linux, ad-hoc codesigns the macOS binary, strips leftover `.pdb`/`.dbg`/`.dSYM` symbols, smoke-tests `--help` on every runner, and archives the executable as `.zip` (Windows) or `.tar.gz` (Linux/macOS). Action versions are Node 24-native (`actions/checkout@v7`, `actions/setup-dotnet@6`, `actions/upload-artifact@v7`, `actions/download-artifact@v8`).
+
+Releases can be published in two ways:
+
+- **Tag push:** push a tag matching `v*` or `<major>.<minor>.<patch>`.
+- **Manual "Run workflow":** enter a `version` tag (e.g. `2.1.0`) and optionally mark it as a `prerelease`. Leave `version` empty to only build all six targets without publishing a release.
+
+The release job resolves `RELEASE_TAG` from the tag or the trimmed `version` input (failing on empty values or whitespace), generates `SHA256SUMS.txt`, and runs `gh release create` targeting the built commit with generated release notes, placing all six archives plus `SHA256SUMS.txt` in the GitHub Release.

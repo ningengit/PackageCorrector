@@ -4,6 +4,14 @@ namespace PackageCorrector;
 
 public static class PackageCorrectorApp
 {
+    private enum ConfirmationAnswer
+    {
+        Yes,
+        No,
+        Manual,
+        EndOfInput,
+    }
+
     public static int Run(string[] args)
     {
         if (args.Any(static a => a is "-h" or "--help"))
@@ -27,32 +35,32 @@ public static class PackageCorrectorApp
             }
         }
 
-        string incorrectPackagePath;
-        string correctPackagePath;
-        string unityAssetsPath;
+        return positionalArgs.Count switch
+        {
+            0 => RunInteractiveAuto(dryRun),
+            1 => RunAutoForProject(NormalizePath(positionalArgs[0]), dryRun),
+            3 => RunExplicitPaths(
+                NormalizePath(positionalArgs[0]),
+                NormalizePath(positionalArgs[1]),
+                NormalizePath(positionalArgs[2]),
+                dryRun),
+            _ => ShowArgumentError(),
+        };
+    }
 
-        if (positionalArgs.Count == 0)
-        {
-            incorrectPackagePath = NormalizePath(PromptForPath(
-                "Give the path to the Incorrect GUIDs (the decompiled package folder, or a .dll file), usually '/Assets/Scripts/[Package]':"));
-            correctPackagePath = NormalizePath(PromptForPath(
-                "Give the path to the actual package (the package folder, or a .dll file), usually '/Library/PackageCache/[Package]':"));
-            unityAssetsPath = NormalizePath(PromptForPath(
-                "Give the path to the Unity project's 'Assets' folder '/Assets':"));
-        }
-        else if (positionalArgs.Count == 3)
-        {
-            incorrectPackagePath = NormalizePath(positionalArgs[0]);
-            correctPackagePath = NormalizePath(positionalArgs[1]);
-            unityAssetsPath = NormalizePath(positionalArgs[2]);
-        }
-        else
-        {
-            Console.Error.WriteLine("Error: Expected either 0 arguments (interactive mode) or 3 paths.");
-            PrintUsage();
-            return 1;
-        }
+    private static int ShowArgumentError()
+    {
+        Console.Error.WriteLine("Error: Expected 0 arguments (interactive auto mode), 1 Unity project path, or 3 paths.");
+        PrintUsage();
+        return 1;
+    }
 
+    private static int RunExplicitPaths(
+        string incorrectPackagePath,
+        string correctPackagePath,
+        string unityAssetsPath,
+        bool dryRun)
+    {
         if (!TryResolvePackage("Decompiled package path", incorrectPackagePath, out PackageInput? incorrect) ||
             !TryResolvePackage("Actual package path", correctPackagePath, out PackageInput? correct) ||
             !ValidateDirectory("Unity Assets path", unityAssetsPath))
@@ -83,21 +91,363 @@ public static class PackageCorrectorApp
             return 0;
         }
 
+        IReadOnlyList<string> excludedPaths = BuildExcludedPaths([(incorrect, correct)]);
+        return ExecutePlan(unityAssetsPath, plan, dryRun, excludedPaths);
+    }
+
+    private static int RunInteractiveAuto(bool dryRun)
+    {
+        string? projectRoot = null;
+
+        if (PackageAutoDetector.TryResolveUnityProject(Environment.CurrentDirectory, out string detected))
+        {
+            Console.WriteLine($"Detected Unity project: {detected}");
+            ConfirmationAnswer answer = AskConfirmation("Use this Unity project? [Y/n]");
+            if (answer == ConfirmationAnswer.Manual)
+            {
+                return RunManualInteractive(dryRun);
+            }
+
+            if (answer == ConfirmationAnswer.EndOfInput)
+            {
+                return 1;
+            }
+
+            if (answer == ConfirmationAnswer.Yes)
+            {
+                projectRoot = detected;
+            }
+        }
+
+        if (projectRoot is null)
+        {
+            if (!TryPromptUnityProject(out string promptedProject, out bool manualRequested, out bool aborted))
+            {
+                if (manualRequested)
+                {
+                    return RunManualInteractive(dryRun);
+                }
+
+                return aborted ? 1 : 0;
+            }
+
+            projectRoot = promptedProject;
+        }
+
+        return RunAutoDetection(projectRoot, dryRun);
+    }
+
+    private static int RunAutoForProject(string projectPath, bool dryRun)
+    {
+        if (!PackageAutoDetector.TryResolveUnityProject(projectPath, out string projectRoot))
+        {
+            Console.Error.WriteLine(
+                $"Error: '{projectPath}' is not a Unity project folder or its Assets folder (expected Assets/ plus ProjectSettings/ or Library/).");
+            return 1;
+        }
+
+        return RunAutoDetection(projectRoot, dryRun);
+    }
+
+    private static bool TryPromptUnityProject(out string projectRoot, out bool manualRequested, out bool aborted)
+    {
+        projectRoot = string.Empty;
+        manualRequested = false;
+        aborted = false;
+
+        while (true)
+        {
+            Console.WriteLine("Enter the Unity project path (project folder or its Assets folder, or 'm' for manual 3-path entry):");
+            string? input = ReadNormalizedLine();
+            if (input is null)
+            {
+                aborted = true;
+                return false;
+            }
+
+            if (input.Length == 0)
+            {
+                Console.WriteLine("Path cannot be empty.");
+                continue;
+            }
+
+            if (IsManualChoice(input))
+            {
+                manualRequested = true;
+                return false;
+            }
+
+            if (PackageAutoDetector.TryResolveUnityProject(input, out projectRoot))
+            {
+                return true;
+            }
+
+            Console.WriteLine($"Error: '{input}' is not a Unity project (expected Assets/ plus ProjectSettings/ or Library/).");
+        }
+    }
+
+    private static int RunAutoDetection(string projectRoot, bool dryRun)
+    {
+        string assetsPath = System.IO.Path.Combine(projectRoot, "Assets");
+        Console.WriteLine();
+        Console.WriteLine($"Unity project: {projectRoot}");
+        Console.WriteLine($"Assets folder: {assetsPath}");
+        Console.WriteLine("Auto-detecting broken -> actual package pairs...");
+
+        List<DetectedPackagePair> pairs;
+        try
+        {
+            pairs = PackageAutoDetector.DetectPairsForProject(
+                projectRoot,
+                warning => Console.Error.WriteLine($"Warning: {warning}"));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"Error: {ex.Message}");
+            return 1;
+        }
+
+        if (pairs.Count == 0)
+        {
+            Console.WriteLine("No package pairs were auto-detected.");
+            Console.WriteLine("Falling back to manual 3-path entry.");
+            return RunManualInteractive(dryRun);
+        }
+
+        Console.WriteLine();
+        Console.WriteLine($"Detected {pairs.Count} package pair(s):");
+        for (int i = 0; i < pairs.Count; i++)
+        {
+            DisplayPair(pairs[i], i + 1, pairs.Count);
+        }
+
+        return ConfirmAndRunPairs(assetsPath, pairs, dryRun);
+    }
+
+    private static void DisplayPair(DetectedPackagePair pair, int index, int count)
+    {
+        Console.WriteLine();
+        Console.WriteLine($"  [{index}/{count}] Broken -> Actual ({pair.ModeDisplay})");
+        Console.WriteLine($"       Broken: {pair.BrokenPath}");
+        Console.WriteLine($"       Actual: {pair.ActualPath}");
+        Console.WriteLine($"       Mode:   {pair.ModeDisplay}");
+        Console.WriteLine(
+            $"       Match:  {pair.MatchCount}/{pair.TotalScripts} scripts matched " +
+            $"({pair.MatchPercentage:0.#}%, {pair.ExactNamespaceMatchCount} exact namespace+class matches)");
+        if (pair.SampleMatchedTypes.Count > 0)
+        {
+            Console.WriteLine($"       Samples: {string.Join(", ", pair.SampleMatchedTypes)}");
+        }
+    }
+
+    private static int ConfirmAndRunPairs(string assetsPath, List<DetectedPackagePair> pairs, bool dryRun)
+    {
+        var selected = new List<DetectedPackagePair>();
+        bool sessionDryRun = dryRun;
+
+        for (int i = 0; i < pairs.Count; i++)
+        {
+            DetectedPackagePair pair = pairs[i];
+            while (true)
+            {
+                Console.WriteLine();
+                Console.WriteLine($"Approve pair {i + 1}/{pairs.Count}: {pair.BrokenPath} -> {pair.ActualPath}");
+                string? answer = Prompt("Choice [y]es / [n]o / [a]ll / [d]ry-run / [m]anual: ");
+                if (answer is null)
+                {
+                    Console.WriteLine("Cancelled.");
+                    return 1;
+                }
+
+                string choice = answer.ToLowerInvariant();
+                if (choice.Length == 0 || choice is "y" or "yes")
+                {
+                    selected.Add(pair);
+                    break;
+                }
+
+                if (choice is "n" or "no")
+                {
+                    break;
+                }
+
+                if (choice is "a" or "all")
+                {
+                    selected.AddRange(pairs.Skip(i));
+                    i = pairs.Count;
+                    break;
+                }
+
+                if (choice is "d" or "dry-run" or "dryrun")
+                {
+                    selected.AddRange(pairs.Skip(i));
+                    sessionDryRun = true;
+                    i = pairs.Count;
+                    break;
+                }
+
+                if (IsManualChoice(choice))
+                {
+                    return RunManualInteractive(dryRun);
+                }
+
+                Console.WriteLine("Please enter y, n, a, d, or m.");
+            }
+        }
+
+        if (selected.Count == 0)
+        {
+            Console.WriteLine();
+            Console.WriteLine("No package pairs approved. Falling back to manual 3-path entry.");
+            return RunManualInteractive(dryRun);
+        }
+
+        Console.WriteLine();
+        Console.WriteLine($"Resolved Unity Assets path: '{assetsPath}'");
+        ConfirmationAnswer assetAnswer = AskConfirmation($"Apply replacements inside '{assetsPath}'? [Y/n]");
+        if (assetAnswer == ConfirmationAnswer.Manual)
+        {
+            return RunManualInteractive(dryRun);
+        }
+
+        if (assetAnswer == ConfirmationAnswer.EndOfInput)
+        {
+            return 1;
+        }
+
+        if (assetAnswer == ConfirmationAnswer.No)
+        {
+            Console.WriteLine("Cancelled. No files were modified.");
+            return 0;
+        }
+
+        return ApplyDetectedPairs(assetsPath, selected, sessionDryRun);
+    }
+
+    private static int ApplyDetectedPairs(string assetsPath, List<DetectedPackagePair> selected, bool dryRun)
+    {
+        Console.WriteLine();
+        Console.WriteLine("Building mapping rules...");
+
+        var plans = new List<CorrectionPlan>();
+        var pairs = new List<(PackageInput Incorrect, PackageInput Correct)>();
+
+        foreach (DetectedPackagePair pair in selected)
+        {
+            Console.WriteLine($"Preparing: {pair.BrokenPath} -> {pair.ActualPath} ({pair.ModeDisplay})");
+            if (!TryResolvePackage("Broken package path", pair.BrokenPath, out PackageInput? incorrect) ||
+                !TryResolvePackage("Actual package path", pair.ActualPath, out PackageInput? correct))
+            {
+                return 1;
+            }
+
+            CorrectionPlan plan;
+            try
+            {
+                plan = CorrectionPlanner.BuildPlan(
+                    incorrect,
+                    correct,
+                    mapping => Console.WriteLine($"Mapped: {mapping.IncorrectGuid} -> {mapping.CorrectGuid} ({mapping.RelativePath})"),
+                    warning => Console.Error.WriteLine($"Warning: {warning}"));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or BadImageFormatException)
+            {
+                Console.Error.WriteLine($"Error: {ex.Message}");
+                return 1;
+            }
+
+            if (plan.MappingCount == 0)
+            {
+                Console.WriteLine("No mappings found for this pair; skipping.");
+                continue;
+            }
+
+            plans.Add(plan);
+            pairs.Add((incorrect, correct));
+        }
+
+        if (plans.Count == 0)
+        {
+            Console.WriteLine("No mappings found.");
+            return 0;
+        }
+
+        CorrectionPlan combined = MergePlans(plans);
+        if (combined.MappingCount == 0)
+        {
+            Console.WriteLine("No mappings found.");
+            return 0;
+        }
+
+        IReadOnlyList<string> excludedPaths = BuildExcludedPaths(pairs);
+        return ExecutePlan(assetsPath, combined, dryRun, excludedPaths);
+    }
+
+    private static CorrectionPlan MergePlans(List<CorrectionPlan> plans)
+    {
+        var guidMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var scriptRules = new List<ScriptReferenceRule>();
+        var scriptKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (CorrectionPlan plan in plans)
+        {
+            foreach ((string oldGuid, string newGuid) in plan.GuidMap)
+            {
+                if (!guidMap.TryGetValue(oldGuid, out string? existing))
+                {
+                    guidMap[oldGuid] = newGuid;
+                }
+                else if (!string.Equals(existing, newGuid, StringComparison.OrdinalIgnoreCase))
+                {
+                    Console.Error.WriteLine(
+                        $"Warning: conflicting GUID mapping for {oldGuid}: {existing} vs {newGuid}; keeping first.");
+                }
+            }
+
+            foreach (ScriptReferenceRule rule in plan.ScriptRules)
+            {
+                string key = rule.OldFileId.ToString(System.Globalization.CultureInfo.InvariantCulture) + ":" + rule.OldGuid;
+                if (scriptKeys.Add(key))
+                {
+                    scriptRules.Add(rule);
+                }
+            }
+        }
+
+        return new CorrectionPlan(guidMap, scriptRules);
+    }
+
+    private static IReadOnlyList<string> BuildExcludedPaths(IEnumerable<(PackageInput Incorrect, PackageInput Correct)> pairs)
+    {
+        var excluded = new List<string>();
+        foreach ((PackageInput incorrect, PackageInput correct) in pairs)
+        {
+            excluded.Add(incorrect.Path);
+            if (incorrect.IsDll)
+            {
+                excluded.Add(incorrect.Path + ".meta");
+            }
+
+            excluded.Add(correct.Path);
+            if (correct.IsDll)
+            {
+                excluded.Add(correct.Path + ".meta");
+            }
+        }
+
+        return excluded;
+    }
+
+    private static int ExecutePlan(
+        string unityAssetsPath,
+        CorrectionPlan plan,
+        bool dryRun,
+        IReadOnlyList<string> excludedPaths)
+    {
         Console.WriteLine();
         Console.WriteLine(dryRun
             ? "Scanning Unity project files (dry run)..."
             : "Processing Unity project files...");
-
-        var excludedPaths = new List<string> { incorrect.Path, correct.Path };
-        if (incorrect.IsDll)
-        {
-            excludedPaths.Add(incorrect.Path + ".meta");
-        }
-
-        if (correct.IsDll)
-        {
-            excludedPaths.Add(correct.Path + ".meta");
-        }
 
         var consoleLock = new object();
         var stopwatch = Stopwatch.StartNew();
@@ -143,6 +493,72 @@ public static class PackageCorrectorApp
         return 0;
     }
 
+    private static int RunManualInteractive(bool dryRun)
+    {
+        Console.WriteLine();
+        Console.WriteLine("Manual path entry:");
+        string incorrectPackagePath = NormalizePath(PromptForPath(
+            "Give the path to the Incorrect GUIDs (the decompiled package folder, or a .dll file), usually '/Assets/Scripts/[Package]':"));
+        string correctPackagePath = NormalizePath(PromptForPath(
+            "Give the path to the actual package (the package folder, or a .dll file), usually '/Library/PackageCache/[Package]':"));
+        string unityAssetsPath = NormalizePath(PromptForPath(
+            "Give the path to the Unity project's 'Assets' folder '/Assets':"));
+
+        return RunExplicitPaths(incorrectPackagePath, correctPackagePath, unityAssetsPath, dryRun);
+    }
+
+    private static ConfirmationAnswer AskConfirmation(string prompt)
+    {
+        while (true)
+        {
+            string? answer = Prompt(prompt + " (or [m]anual): ");
+            if (answer is null)
+            {
+                return ConfirmationAnswer.EndOfInput;
+            }
+
+            string choice = answer.Trim().ToLowerInvariant();
+            if (choice.Length == 0 || choice is "y" or "yes")
+            {
+                return ConfirmationAnswer.Yes;
+            }
+
+            if (choice is "n" or "no")
+            {
+                return ConfirmationAnswer.No;
+            }
+
+            if (IsManualChoice(choice))
+            {
+                return ConfirmationAnswer.Manual;
+            }
+
+            Console.WriteLine("Please answer y or n (or m for manual entry).");
+        }
+    }
+
+    private static string? Prompt(string prompt)
+    {
+        Console.Write(prompt);
+        string? line = Console.ReadLine();
+        if (line is null)
+        {
+            Console.WriteLine();
+            return null;
+        }
+
+        return line.Trim();
+    }
+
+    private static string? ReadNormalizedLine() => NormalizePathOrNull(Console.ReadLine());
+
+    private static string? NormalizePathOrNull(string? path) =>
+        path is null ? null : NormalizePath(path);
+
+    private static bool IsManualChoice(string value) =>
+        value.Trim().Equals("m", StringComparison.OrdinalIgnoreCase) ||
+        value.Trim().Equals("manual", StringComparison.OrdinalIgnoreCase);
+
     private static bool TryResolvePackage(string label, string path, out PackageInput input)
     {
         if (PackageInput.TryResolve(path, out PackageInput? resolved, out string? error) && resolved is not null)
@@ -180,9 +596,22 @@ public static class PackageCorrectorApp
     {
         Console.WriteLine("Usage:");
         Console.WriteLine("  PackageCorrector");
+        Console.WriteLine("  PackageCorrector <unityProjectPath> [--dry-run]");
         Console.WriteLine("  PackageCorrector <decompiledPackagePath|dllPath> <actualPackagePath|dllPath> <unityAssetsPath> [--dry-run]");
         Console.WriteLine();
+        Console.WriteLine("Invocation modes:");
+        Console.WriteLine("  0 args   Interactive auto mode. Detects a Unity project from the current directory or an ancestor,");
+        Console.WriteLine("           or prompts for one project path (its Assets folder is also accepted).");
+        Console.WriteLine("  1 arg    Auto-detect package pairs for the given Unity project folder (or its Assets folder).");
+        Console.WriteLine("  3 args   Explicit non-interactive mode for scripts/automation (paths may be folders or .dll files).");
+        Console.WriteLine();
+        Console.WriteLine("Auto mode discovers broken package folders under Assets and matches them against folders in");
+        Console.WriteLine("Library/PackageCache and Packages, or managed .dll files with valid .dll.meta files.");
+        Console.WriteLine("Detected pairs show mode/match stats/samples and require confirmation before edits; choose");
+        Console.WriteLine("[d]ry-run to preview or [m]anual to enter all three paths manually.");
+        Console.WriteLine();
         Console.WriteLine("Paths:");
+        Console.WriteLine("  unityProjectPath       Unity project folder, or its Assets folder.");
         Console.WriteLine("  decompiledPackagePath  Decompiled package folder or a managed .dll file.");
         Console.WriteLine("  actualPackagePath      Actual package folder or a managed .dll file.");
         Console.WriteLine("                         A .dll file requires a sibling <name>.dll.meta with a 32-char hex GUID.");

@@ -21,6 +21,12 @@ internal static class Program
         Run("--dry-run does not modify files", TestDryRun);
         Run("Missing/invalid .dll.meta fails with exit code 1", TestMissingOrInvalidMeta);
         Run("DLL type matching fallback and ambiguity", TestDllTypeMatchingFallbackAndAmbiguity);
+        Run("Auto-detect Folder -> Folder package pair", TestAutoDetectorFolderToFolder);
+        Run("Auto-detect Folder -> .dll package pair", TestAutoDetectorFolderToDll);
+        Run("Auto-detect rejects namespace collision", TestAutoDetectorRejectsNamespaceCollision);
+        Run("Interactive auto mode confirms, rejects, and supports manual/dry-run", TestInteractiveAutoMode);
+        Run("Interactive 0-arg detects project from current directory", TestInteractiveZeroArgCurrentDirectory);
+        Run("Interactive approves multiple pairs in one session", TestInteractiveMultiplePairs);
 
         Console.WriteLine();
         Console.WriteLine($"Passed: {_passed}, Failed: {_failed}");
@@ -507,6 +513,311 @@ internal static class Program
         }
     }
 
+    private static void TestAutoDetectorFolderToFolder()
+    {
+        (string root, string broken, string actual, string assets, string _) = CreateDetectedFolderProject();
+        try
+        {
+            AssertTrue(PackageAutoDetector.TryResolveUnityProject(root, out string resolvedFromRoot), "resolve from project root");
+            AssertEqual(Path.GetFullPath(root), resolvedFromRoot, "project root resolution");
+            AssertTrue(PackageAutoDetector.TryResolveUnityProject(assets, out string resolvedFromAssets), "resolve from Assets folder");
+            AssertEqual(Path.GetFullPath(root), resolvedFromAssets, "Assets folder resolves to parent project root");
+
+            List<DetectedPackagePair> pairs = PackageAutoDetector.DetectPairs(root);
+            AssertEqual(1, pairs.Count, "one detected pair");
+            DetectedPackagePair pair = pairs[0];
+            AssertEqual(Path.GetFullPath(broken), pair.BrokenPath, "broken path");
+            AssertEqual(Path.GetFullPath(actual), pair.ActualPath, "actual path");
+            AssertEqual(PackageMappingMode.FolderToFolder, pair.Mode, "mode");
+            AssertEqual("Folder -> Folder", pair.ModeDisplay, "mode display");
+            AssertEqual(2, pair.MatchCount, "match count");
+            AssertEqual(2, pair.TotalScripts, "total scripts");
+            AssertEqual(100.0, pair.MatchPercentage, "match percentage");
+            AssertEqual(2, pair.ExactNamespaceMatchCount, "exact namespace matches");
+            AssertEqual(2, pair.MetaFilenameOverlap, "meta filename overlap");
+            AssertTrue(pair.SampleMatchedTypes.Contains("Game.UI.InventoryPanel"), "sample InventoryPanel");
+            AssertTrue(pair.SampleMatchedTypes.Contains("Game.UI.SettingsAsset"), "sample SettingsAsset");
+        }
+        finally
+        {
+            DeleteTempDir(root);
+        }
+    }
+
+    private static void TestAutoDetectorFolderToDll()
+    {
+        string root = CreateTempDir();
+        try
+        {
+            string assets = Path.Combine(root, "Assets");
+            string broken = Path.Combine(assets, "Scripts", "TmpPkg");
+            Directory.CreateDirectory(Path.Combine(broken, "Runtime"));
+            Directory.CreateDirectory(Path.Combine(root, "ProjectSettings"));
+
+            WriteScript(Path.Combine(broken, "Runtime"), "TextMeshProUGUI", "12121212121212121212121212121212", """
+                namespace TMPro
+                {
+                    public class TextMeshProUGUI { }
+                }
+                """);
+            WriteScript(Path.Combine(broken, "Runtime"), "InventoryPanel", "34343434343434343434343434343434", """
+                namespace Game.UI;
+                public sealed class InventoryPanel { }
+                """);
+
+            string dllPath = Path.Combine(assets, "Plugins", "TmpPkg.dll");
+            CopyFixtureDll(dllPath, "abababababababababababababababab");
+
+            List<DetectedPackagePair> pairs = PackageAutoDetector.DetectPairs(root);
+            AssertEqual(1, pairs.Count, "one detected folder -> dll pair");
+            DetectedPackagePair pair = pairs[0];
+            AssertEqual(Path.GetFullPath(broken), pair.BrokenPath, "broken path");
+            AssertEqual(Path.GetFullPath(dllPath), pair.ActualPath, "actual dll path");
+            AssertEqual(PackageMappingMode.FolderToDll, pair.Mode, "mode");
+            AssertEqual("Folder -> .dll", pair.ModeDisplay, "mode display");
+            AssertEqual(2, pair.MatchCount, "match count");
+            AssertEqual(2, pair.TotalScripts, "total scripts");
+            AssertEqual(2, pair.ExactNamespaceMatchCount, "exact namespace matches");
+            AssertEqual(0, pair.MetaFilenameOverlap, "dll has no meta overlap");
+            AssertTrue(pair.SampleMatchedTypes.Contains("TMPro.TextMeshProUGUI"), "sample TextMeshProUGUI");
+        }
+        finally
+        {
+            DeleteTempDir(root);
+        }
+    }
+
+    private static void TestAutoDetectorRejectsNamespaceCollision()
+    {
+        string root = CreateTempDir();
+        try
+        {
+            string assets = Path.Combine(root, "Assets");
+            string broken = Path.Combine(assets, "Scripts", "Collision");
+            string actual = Path.Combine(root, "Library", "PackageCache", "com.unity.ugui@1.0.0");
+            Directory.CreateDirectory(broken);
+            Directory.CreateDirectory(actual);
+            Directory.CreateDirectory(Path.Combine(root, "ProjectSettings"));
+
+            WriteScript(broken, "Object", "55555555555555555555555555555555", """
+                namespace System
+                {
+                    public class Object { }
+                }
+                """);
+            WriteScript(actual, "Object", "66666666666666666666666666666666", """
+                namespace UnityEngine
+                {
+                    public class Object { }
+                }
+                """);
+
+            // Also expose a real DLL containing UnityEngine.Object; System.Object still must not pair.
+            CopyFixtureDll(Path.Combine(assets, "Plugins", "UnityEngine.dll"), "edededededededededededededededed");
+
+            List<DetectedPackagePair> pairs = PackageAutoDetector.DetectPairs(root);
+            AssertEqual(0, pairs.Count, "namespace collision must not produce a pair");
+        }
+        finally
+        {
+            DeleteTempDir(root);
+        }
+    }
+
+    private static void TestInteractiveAutoMode()
+    {
+        const string expectedPrefab =
+            "m_Script: {fileID: 11500000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n" +
+            "m_Settings: {fileID: 11500000, guid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, type: 3}\n";
+
+        (string root, string broken, string actual, string assets, string prefab) = CreateDetectedFolderProject();
+        try
+        {
+            (int exitCode, string stdout, string stderr) = RunAppWithInput("y\ny\n", root);
+            AssertEqual(0, exitCode, $"confirm exit code (stderr: {stderr})");
+            AssertTrue(stdout.Contains("2/2 scripts matched", StringComparison.Ordinal), "stats displayed");
+            AssertTrue(stdout.Contains("Apply replacements inside", StringComparison.Ordinal), "Assets confirmation displayed");
+            AssertEqual(expectedPrefab, File.ReadAllText(prefab), "confirmed interactive rewrite");
+        }
+        finally
+        {
+            DeleteTempDir(root);
+        }
+
+        (root, broken, actual, assets, prefab) = CreateDetectedFolderProject();
+        try
+        {
+            string original = File.ReadAllText(prefab);
+            (int exitCode, string stdout, _) = RunAppWithInput("n\n", assets);
+            AssertEqual(1, exitCode, "rejecting pairs falls back to manual entry and EOF fails validation");
+            AssertTrue(stdout.Contains("Falling back to manual", StringComparison.Ordinal), "manual fallback message");
+            AssertEqual(original, File.ReadAllText(prefab), "rejected pair must not modify files");
+        }
+        finally
+        {
+            DeleteTempDir(root);
+        }
+
+        (root, broken, actual, assets, prefab) = CreateDetectedFolderProject();
+        try
+        {
+            (int exitCode, string stdout, string stderr) = RunAppWithInput(
+                $"m\n{broken}\n{actual}\n{assets}\n",
+                root);
+            AssertEqual(0, exitCode, $"manual fallback exit code (stderr: {stderr})");
+            AssertTrue(stdout.Contains("Manual path entry", StringComparison.Ordinal), "manual entry prompt");
+            AssertEqual(expectedPrefab, File.ReadAllText(prefab), "manual fallback rewrite");
+        }
+        finally
+        {
+            DeleteTempDir(root);
+        }
+
+        (root, broken, actual, assets, prefab) = CreateDetectedFolderProject();
+        try
+        {
+            string original = File.ReadAllText(prefab);
+            (int exitCode, string stdout, string stderr) = RunAppWithInput("d\ny\n", root);
+            AssertEqual(0, exitCode, $"dry-run choice exit code (stderr: {stderr})");
+            AssertTrue(stdout.Contains("[Dry Run] Would correct:", StringComparison.Ordinal), "dry-run output");
+            AssertEqual(original, File.ReadAllText(prefab), "dry-run choice must not modify files");
+        }
+        finally
+        {
+            DeleteTempDir(root);
+        }
+    }
+
+    private static void TestInteractiveZeroArgCurrentDirectory()
+    {
+        (string root, _, _, _, string prefab) = CreateDetectedFolderProject();
+        string originalDirectory = Directory.GetCurrentDirectory();
+        try
+        {
+            Directory.SetCurrentDirectory(Path.Combine(root, "Assets", "Scripts", "MyPkg", "Runtime"));
+            (int exitCode, string stdout, string stderr) = RunAppWithInput("y\ny\ny\n");
+            AssertEqual(0, exitCode, $"0-arg auto exit code (stderr: {stderr})");
+            AssertTrue(stdout.Contains("Detected Unity project:", StringComparison.Ordinal), "cwd project detection");
+            AssertTrue(stdout.Contains("Use this Unity project? [Y/n]", StringComparison.Ordinal), "project confirmation");
+
+            const string expectedPrefab =
+                "m_Script: {fileID: 11500000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n" +
+                "m_Settings: {fileID: 11500000, guid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, type: 3}\n";
+            AssertEqual(expectedPrefab, File.ReadAllText(prefab), "0-arg auto rewrite");
+        }
+        finally
+        {
+            Directory.SetCurrentDirectory(originalDirectory);
+            DeleteTempDir(root);
+        }
+    }
+
+    private static void TestInteractiveMultiplePairs()
+    {
+        string root = CreateTempDir();
+        try
+        {
+            string assets = Path.Combine(root, "Assets");
+            string brokenA = Path.Combine(assets, "Scripts", "PkgA");
+            string brokenB = Path.Combine(assets, "Scripts", "PkgB");
+            string actualA = Path.Combine(root, "Library", "PackageCache", "com.example.pkga@1.0.0");
+            Directory.CreateDirectory(Path.Combine(brokenA, "Runtime"));
+            Directory.CreateDirectory(Path.Combine(brokenB, "Runtime"));
+            Directory.CreateDirectory(Path.Combine(actualA, "Runtime"));
+            Directory.CreateDirectory(Path.Combine(root, "ProjectSettings"));
+
+            const string oldGuidA = "13131313131313131313131313131313";
+            const string newGuidA = "acacacacacacacacacacacacacacacac";
+            const string oldGuidB = "24242424242424242424242424242424";
+            const string newGuidB = "bdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbd";
+
+            WriteScript(Path.Combine(brokenA, "Runtime"), "InventoryPanel", oldGuidA, """
+                namespace Game.UI;
+                public sealed class InventoryPanel { }
+                """);
+            WriteScript(Path.Combine(actualA, "Runtime"), "InventoryPanel", newGuidA, """
+                namespace Game.UI;
+                public sealed class InventoryPanel { }
+                """);
+
+            WriteScript(Path.Combine(brokenB, "Runtime"), "TextMeshProUGUI", oldGuidB, """
+                namespace TMPro
+                {
+                    public class TextMeshProUGUI { }
+                }
+                """);
+            string dllB = Path.Combine(assets, "Plugins", "PkgB.dll");
+            CopyFixtureDll(dllB, newGuidB);
+
+            string excludedSource = Path.Combine(brokenB, "DoNotRewrite.txt");
+            string excludedSourceText = $"m_Script: {{fileID: 11500000, guid: {oldGuidB}, type: 3}}\n";
+            File.WriteAllText(excludedSource, excludedSourceText);
+            string dllMetaBefore = File.ReadAllText(dllB + ".meta");
+
+            string prefab = Path.Combine(assets, "Prefab.prefab");
+            File.WriteAllText(
+                prefab,
+                "m_A: {fileID: 11500000, guid: " + oldGuidA + ", type: 3}\n" +
+                "m_B: {fileID: 11500000, guid: " + oldGuidB + ", type: 3}\n");
+
+            (int exitCode, string stdout, string stderr) = RunAppWithInput("a\ny\n", root);
+            AssertEqual(0, exitCode, $"multi-pair exit code (stderr: {stderr})");
+            AssertTrue(stdout.Contains("Detected 2 package pair(s)", StringComparison.Ordinal), "two pairs detected");
+
+            string tmpFileId = UnityFileId.ComputeDllFileId("TMPro", "TextMeshProUGUI").ToString(CultureInfo.InvariantCulture);
+            string expectedPrefab =
+                "m_A: {fileID: 11500000, guid: " + newGuidA + ", type: 3}\n" +
+                "m_B: {fileID: " + tmpFileId + ", guid: " + newGuidB + ", type: 3}\n";
+            AssertEqual(expectedPrefab, File.ReadAllText(prefab), "both approved pairs applied in one session");
+            AssertEqual(excludedSourceText, File.ReadAllText(excludedSource), "broken source excluded from rewrite");
+            AssertEqual(dllMetaBefore, File.ReadAllText(dllB + ".meta"), "actual DLL meta excluded from rewrite");
+        }
+        finally
+        {
+            DeleteTempDir(root);
+        }
+    }
+
+    private static (string Root, string Broken, string Actual, string Assets, string Prefab) CreateDetectedFolderProject()
+    {
+        string root = CreateTempDir();
+        string assets = Path.Combine(root, "Assets");
+        string broken = Path.Combine(assets, "Scripts", "MyPkg");
+        string actual = Path.Combine(root, "Library", "PackageCache", "com.example.mypkg@1.0.0");
+        Directory.CreateDirectory(Path.Combine(root, "ProjectSettings"));
+        Directory.CreateDirectory(Path.Combine(broken, "Runtime"));
+        Directory.CreateDirectory(Path.Combine(actual, "Runtime"));
+
+        WriteScript(Path.Combine(broken, "Runtime"), "InventoryPanel", "11111111111111111111111111111111", """
+            namespace Game.UI;
+            public sealed class InventoryPanel { }
+            """);
+        WriteScript(Path.Combine(broken, "Runtime"), "SettingsAsset", "22222222222222222222222222222222", """
+            namespace Game.UI
+            {
+                public class SettingsAsset { }
+            }
+            """);
+        WriteScript(Path.Combine(actual, "Runtime"), "InventoryPanel", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", """
+            namespace Game.UI;
+            public sealed class InventoryPanel { }
+            """);
+        WriteScript(Path.Combine(actual, "Runtime"), "SettingsAsset", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", """
+            namespace Game.UI
+            {
+                public class SettingsAsset { }
+            }
+            """);
+
+        string prefab = Path.Combine(assets, "Prefabs", "Test.prefab");
+        Directory.CreateDirectory(Path.GetDirectoryName(prefab)!);
+        File.WriteAllText(
+            prefab,
+            "m_Script: {fileID: 11500000, guid: 11111111111111111111111111111111, type: 3}\n" +
+            "m_Settings: {fileID: 11500000, guid: 22222222222222222222222222222222, type: 3}\n");
+        return (root, broken, actual, assets, prefab);
+    }
+
     private static string FixtureDllPath => typeof(GlobalThing).Assembly.Location;
 
     private static void WriteScript(string directory, string name, string guid, string source)
@@ -568,6 +879,32 @@ internal static class Program
         }
         finally
         {
+            Console.SetOut(originalOut);
+            Console.SetError(originalError);
+        }
+    }
+
+    private static (int ExitCode, string StdOut, string StdErr) RunAppWithInput(
+        string input,
+        params string[] args)
+    {
+        TextWriter originalOut = Console.Out;
+        TextWriter originalError = Console.Error;
+        TextReader originalIn = Console.In;
+        var outWriter = new StringWriter();
+        var errorWriter = new StringWriter();
+
+        try
+        {
+            Console.SetIn(new StringReader(input));
+            Console.SetOut(outWriter);
+            Console.SetError(errorWriter);
+            int exitCode = PackageCorrectorApp.Run(args);
+            return (exitCode, outWriter.ToString(), errorWriter.ToString());
+        }
+        finally
+        {
+            Console.SetIn(originalIn);
             Console.SetOut(originalOut);
             Console.SetError(originalError);
         }
