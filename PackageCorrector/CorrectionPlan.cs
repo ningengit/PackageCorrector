@@ -11,7 +11,8 @@ public sealed record ScriptReferenceRule(int OldFileId, string OldGuid, int NewF
 /// </summary>
 public sealed record CorrectionPlan(
     IReadOnlyDictionary<string, string> GuidMap,
-    IReadOnlyList<ScriptReferenceRule> ScriptRules)
+    IReadOnlyList<ScriptReferenceRule> ScriptRules,
+    int SkippedScriptCount = 0)
 {
     public int MappingCount => GuidMap.Count + ScriptRules.Count;
 

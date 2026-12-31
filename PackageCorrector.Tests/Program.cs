@@ -21,6 +21,8 @@ internal static class Program
         Run("--dry-run does not modify files", TestDryRun);
         Run("Missing/invalid .dll.meta fails with exit code 1", TestMissingOrInvalidMeta);
         Run("DLL type matching fallback and ambiguity", TestDllTypeMatchingFallbackAndAmbiguity);
+        Run(".dll -> Folder prefers filename-matching partial class", TestDllToFolderPartialClassPriority);
+        Run("Default output is concise; --verbose shows planning details", TestVerboseVsConciseOutput);
         Run("Auto-detect Folder -> Folder package pair", TestAutoDetectorFolderToFolder);
         Run("Auto-detect Folder -> .dll package pair", TestAutoDetectorFolderToDll);
         Run("Auto-detect rejects namespace collision", TestAutoDetectorRejectsNamespaceCollision);
@@ -508,6 +510,169 @@ internal static class Program
                 rule.NewFileId,
                 "fallback uses the matched DLL namespace");
             AssertTrue(warnings.Any(w => w.Contains("Ambiguous", StringComparison.Ordinal)), "ambiguous warning emitted");
+        }
+        finally
+        {
+            DeleteTempDir(root);
+        }
+    }
+
+    private static void TestDllToFolderPartialClassPriority()
+    {
+        string root = CreateTempDir();
+        try
+        {
+            const string brokenDllGuid = "abababababababababababababababab";
+            string brokenDll = Path.Combine(root, "Broken", "Fixture.dll");
+            CopyFixtureDll(brokenDll, brokenDllGuid);
+            AssertTrue(PackageInput.TryResolve(brokenDll, out PackageInput? brokenInput, out string? brokenError), brokenError ?? "resolve dll");
+
+            const string privateGuid = "11111111111111111111111111111111";
+            const string primaryGuid = "22222222222222222222222222222222";
+
+            string correctFolder = Path.Combine(root, "Correct");
+            Directory.CreateDirectory(correctFolder);
+            // Alphabetically earlier non-matching partial file must lose to MyComponent.cs-style primary file.
+            WriteScript(correctFolder, "A_InventoryPanel_Private", privateGuid, """
+                namespace Game.UI;
+                public partial class InventoryPanel { }
+                """);
+            WriteScript(correctFolder, "InventoryPanel", primaryGuid, """
+                namespace Game.UI;
+                public partial class InventoryPanel { }
+                """);
+
+            AssertTrue(PackageInput.TryResolve(correctFolder, out PackageInput? correctInput, out string? folderError), folderError ?? "resolve folder");
+
+            var warnings = new List<string>();
+            var details = new List<string>();
+            CorrectionPlan plan = CorrectionPlanner.BuildPlan(
+                brokenInput!,
+                correctInput!,
+                onWarning: warnings.Add,
+                onDetail: details.Add);
+
+            AssertEqual(1, plan.ScriptRules.Count, "one rule for the shared partial type");
+            ScriptReferenceRule rule = plan.ScriptRules[0];
+            AssertEqual(primaryGuid, rule.NewGuid, "filename-matching primary file selected");
+            AssertEqual(brokenDllGuid, rule.OldGuid, "rule maps from the broken DLL GUID");
+            AssertEqual(UnityFileId.ComputeDllFileId("Game.UI", "InventoryPanel"), rule.OldFileId, "broken DLL fileID");
+            AssertEqual(11500000, rule.NewFileId, "target CS script fileID");
+            AssertEqual(0, warnings.Count, "no conflict warning for non-matching partial file");
+            AssertTrue(
+                details.Any(d => d.Contains("Partial class resolution", StringComparison.Ordinal) &&
+                                 d.Contains("InventoryPanel.cs", StringComparison.Ordinal) &&
+                                 d.Contains("A_InventoryPanel_Private.cs", StringComparison.Ordinal)),
+                "verbose partial-class resolution note emitted");
+
+            // Two files at the same best tier (both exact filename matches in different folders) must warn.
+            const string tieGuidA = "33333333333333333333333333333333";
+            const string tieGuidB = "44444444444444444444444444444444";
+            string conflictFolder = Path.Combine(root, "Conflict");
+            Directory.CreateDirectory(Path.Combine(conflictFolder, "A"));
+            Directory.CreateDirectory(Path.Combine(conflictFolder, "B"));
+            WriteScript(Path.Combine(conflictFolder, "A"), "InventoryPanel", tieGuidA, """
+                namespace Game.UI;
+                public partial class InventoryPanel { }
+                """);
+            WriteScript(Path.Combine(conflictFolder, "B"), "InventoryPanel", tieGuidB, """
+                namespace Game.UI;
+                public partial class InventoryPanel { }
+                """);
+            AssertTrue(PackageInput.TryResolve(conflictFolder, out PackageInput? conflictInput, out string? conflictError), conflictError ?? "resolve conflict folder");
+
+            var conflictWarnings = new List<string>();
+            CorrectionPlan conflictPlan = CorrectionPlanner.BuildPlan(
+                brokenInput!,
+                conflictInput!,
+                onWarning: conflictWarnings.Add);
+
+            AssertEqual(1, conflictPlan.ScriptRules.Count, "one rule for same-tier tie");
+            AssertEqual(tieGuidA, conflictPlan.ScriptRules[0].NewGuid, "same-tier tie resolved deterministically by relative path");
+            AssertTrue(
+                conflictWarnings.Any(w => w.Contains("Conflicting script mapping", StringComparison.Ordinal)),
+                "same-tier tie emits a conflict warning");
+        }
+        finally
+        {
+            DeleteTempDir(root);
+        }
+    }
+
+    private static void TestVerboseVsConciseOutput()
+    {
+        string root = CreateTempDir();
+        try
+        {
+            string assets = Path.Combine(root, "Assets");
+            string scriptsFolder = Path.Combine(root, "Package", "Scripts");
+            Directory.CreateDirectory(assets);
+            Directory.CreateDirectory(scriptsFolder);
+            Directory.CreateDirectory(Path.Combine(scriptsFolder, "Editor"));
+            Directory.CreateDirectory(Path.Combine(scriptsFolder, "Tests"));
+
+            string brokenDll = Path.Combine(root, "Broken", "Fixture.dll");
+            CopyFixtureDll(brokenDll, "abababababababababababababababab");
+
+            WriteScript(scriptsFolder, "InventoryPanel", "11111111111111111111111111111111", """
+                namespace Game.UI;
+                public sealed class InventoryPanel { }
+                """);
+            WriteScript(scriptsFolder, "Mismatch", "22222222222222222222222222222222", """
+                namespace Game.UI
+                {
+                    public class SettingsAsset { }
+                }
+                """);
+            WriteScript(Path.Combine(scriptsFolder, "Editor"), "OnlyEditor", "33333333333333333333333333333333", """
+                namespace Game.Editor;
+                public sealed class OnlyEditor { }
+                """);
+            WriteScript(Path.Combine(scriptsFolder, "Tests"), "OnlyTests", "44444444444444444444444444444444", """
+                namespace Game.Tests;
+                public sealed class OnlyTests { }
+                """);
+            WriteScript(scriptsFolder, "AssemblyInfo", "55555555555555555555555555555555", """
+                // No type declaration in this file.
+                """);
+
+            (int exitCode, string stdout, string stderr) = RunApp(brokenDll, scriptsFolder, assets);
+            AssertEqual(0, exitCode, $"concise exit code (stderr: {stderr})");
+            string conciseCombined = stdout + "\n" + stderr;
+            AssertTrue(
+                stdout.Contains(
+                    "Mapped 2 type(s) (skipped 3 unmatched/non-type script(s); run with --verbose for details)",
+                    StringComparison.Ordinal),
+                $"concise summary line: {stdout}");
+            AssertTrue(!stdout.Contains("Mapped: ", StringComparison.Ordinal), "default omits per-file Mapped lines");
+            AssertTrue(!conciseCombined.Contains("No matching type in the DLL", StringComparison.Ordinal), "default omits unmatched DLL type skips");
+            AssertTrue(!conciseCombined.Contains("No class/struct/interface/enum declaration found", StringComparison.Ordinal), "default omits non-type skips");
+            AssertTrue(!conciseCombined.Contains("does not match the file name", StringComparison.Ordinal), "default omits filename-mismatch notes");
+            AssertTrue(!conciseCombined.Contains("Editor/OnlyEditor.cs", StringComparison.Ordinal), "default omits Editor skip spam");
+            AssertTrue(!conciseCombined.Contains("Tests/OnlyTests.cs", StringComparison.Ordinal), "default omits Tests skip spam");
+
+            (exitCode, stdout, stderr) = RunApp("--verbose", "--dry-run", brokenDll, scriptsFolder, assets);
+            AssertEqual(0, exitCode, $"verbose exit code (stderr: {stderr})");
+            AssertTrue(stdout.Contains("Mapped: ", StringComparison.Ordinal), "verbose prints Mapped lines");
+            AssertTrue(
+                stdout.Contains("No matching type in the DLL for 'Game.Editor.OnlyEditor' ('Editor/OnlyEditor.cs')", StringComparison.Ordinal),
+                "verbose prints Editor skip reason");
+            AssertTrue(
+                stdout.Contains("No matching type in the DLL for 'Game.Tests.OnlyTests' ('Tests/OnlyTests.cs')", StringComparison.Ordinal),
+                "verbose prints Tests skip reason");
+            AssertTrue(
+                stdout.Contains("No class/struct/interface/enum declaration found in 'AssemblyInfo.cs'", StringComparison.Ordinal),
+                "verbose prints non-type skip reason");
+            AssertTrue(
+                stdout.Contains("Type 'SettingsAsset' in 'Mismatch.cs' does not match the file name", StringComparison.Ordinal),
+                "verbose prints filename-mismatch note");
+            AssertTrue(
+                stdout.Contains("Mapped 2 type(s) (skipped 3 unmatched/non-type script(s))", StringComparison.Ordinal),
+                "verbose prints summary without verbose hint");
+
+            (exitCode, stdout, stderr) = RunApp("-v", brokenDll, scriptsFolder, assets);
+            AssertEqual(0, exitCode, $"-v exit code (stderr: {stderr})");
+            AssertTrue(stdout.Contains("Mapped: ", StringComparison.Ordinal), "-v alias enables verbose output");
         }
         finally
         {

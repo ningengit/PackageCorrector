@@ -29,6 +29,7 @@ For script-reference rewrites:
 - Types are read directly from the `.dll` metadata using `System.Reflection.Metadata`/`PEReader` (no runtime assembly loading, no external packages). Matching first tries the exact `(Namespace, Name)`, then falls back to a unique type `Name` (ambiguous names are skipped with a warning).
 - Unity's MonoScript `fileID` for a type compiled into a DLL is computed as the little-endian signed 32-bit integer from the MD4 digest of the UTF-8 bytes of `"s\0\0\0" + namespace + className`. The MD4 implementation is pure C# and Native AOT compatible.
 - Only the `fileID` and `guid` values inside `{fileID: ..., guid: ...}` are changed; surrounding whitespace/formatting and the trailing `, type: 3}` stay intact.
+- In `.dll -> Folder` mode, when several `.cs` files declare the same `(Namespace, ClassName)` (for example `partial` classes split across `TextMeshProUGUI.cs` and `TMPro_UGUI_Private.cs`), the target is chosen deterministically per `(dllFileId, dllGuid)` regardless of filesystem enumeration order: (1) exact filename stem matching the class name, (2) case-insensitive filename stem match, (3) non-matching filename. A filename-matching file silently wins over non-matching partial files; a conflict warning is only emitted when multiple files at the *same* best tier collide (e.g. two `Foo.cs` files in different folders).
 - Binary files are skipped, and the source package path/file (including a source `.dll` and its `.dll.meta`) is excluded from rewriting. Use `--dry-run` to preview changes without writing.
 
 ## Download
@@ -48,8 +49,8 @@ Prebuilt standalone Native AOT binaries (no .NET runtime required) for Windows, 
 | Arguments | Mode |
 | --- | --- |
 | 0 args (`PackageCorrector`) | Interactive auto mode: detects the Unity project from the current directory or an ancestor, or prompts for one project path. |
-| 1 arg (`PackageCorrector <unityProjectPath> [--dry-run]`) | Auto-detect package pairs for that Unity project (its `Assets` folder is also accepted). |
-| 3 args (`PackageCorrector <broken> <actual> <assets> [--dry-run]`) | Explicit non-interactive mode for scripts/automation, unchanged. |
+| 1 arg (`PackageCorrector <unityProjectPath> [--dry-run] [-v]`) | Auto-detect package pairs for that Unity project (its `Assets` folder is also accepted). |
+| 3 args (`PackageCorrector <broken> <actual> <assets> [--dry-run] [-v]`) | Explicit non-interactive mode for scripts/automation, unchanged. |
 
 ### Interactive auto mode (0 or 1 args)
 
@@ -101,7 +102,7 @@ Choose `[m]anual` at any confirmation prompt (or fall back automatically) to ent
 Pass all three paths directly as arguments (add `--dry-run` to preview changes without modifying any files). The first two paths may be folders or `.dll` files; the third must be the Unity `Assets` folder:
 
 ```sh
-PackageCorrector "<decompiledPackagePath|dllPath>" "<actualPackagePath|dllPath>" "<unityAssetsPath>" [--dry-run]
+PackageCorrector "<decompiledPackagePath|dllPath>" "<actualPackagePath|dllPath>" "<unityAssetsPath>" [--dry-run] [-v|--verbose]
 ```
 
 Examples:
@@ -121,12 +122,33 @@ PackageCorrector ".\Assets\Plugins\MyPackage.dll" ".\Library\PackageCache\com.ex
 
 # Preview only
 PackageCorrector ".\Assets\Scripts\MyPackage" ".\Library\PackageCache\com.example.mypackage" ".\Assets" --dry-run
+
+# Show detailed per-file planning output
+PackageCorrector ".\Assets\Plugins\Unity.TextMeshPro.dll" ".\Library\PackageCache\com.unity.textmeshpro@3.0.6" ".\Assets" --verbose
 ```
 
 Or run directly from source:
 
 ```sh
-dotnet run --project PackageCorrector -- "<decompiledPackagePath|dllPath>" "<actualPackagePath|dllPath>" "<unityAssetsPath>" [--dry-run]
+dotnet run --project PackageCorrector -- "<decompiledPackagePath|dllPath>" "<actualPackagePath|dllPath>" "<unityAssetsPath>" [--dry-run] [-v|--verbose]
+```
+
+### Output & verbosity
+
+By default, planning output is concise. Routine per-file noise is suppressed: individual `Mapped: ...` lines, `No matching type in the DLL` skips (e.g. `Editor/` and `Tests/` scripts), `No class/struct/interface/enum declaration found` skips (e.g. `AssemblyInfo.cs`), and `does not match the file name` notes. Instead, a single summary line is printed per prepared pair:
+
+```text
+Mapped 51 type(s) (skipped 52 unmatched/non-type script(s); run with --verbose for details)
+```
+
+Real actionable warnings and errors are always printed: true unresolved mapping conflicts, ambiguous DLL type names, I/O errors, and missing/invalid `.meta` files.
+
+Pass `-v` or `--verbose` (combinable with 0-arg, 1-arg, 3-arg, and `--dry-run` modes) to print all individual `Mapped: ...` lines, skipped-file reasons, partial-class resolution notes (which `.cs` file was chosen and why), and filename-mismatch notes:
+
+```sh
+PackageCorrector --verbose
+PackageCorrector "C:\MyUnityProject" --dry-run -v
+PackageCorrector "<broken>" "<actual>" "<assets>" --dry-run --verbose
 ```
 
 ### Tests
@@ -136,7 +158,7 @@ The test project is a zero-dependency console runner (no NuGet test frameworks):
 dotnet run --project PackageCorrector.Tests\PackageCorrector.Tests.csproj -c Release
 ```
 
-It covers RFC 1320 MD4 vectors, the known `TMPro.TextMeshProUGUI` Unity DLL `fileID` (`1453722849`), C# namespace/comment/string parsing, all mapping modes end-to-end, `--dry-run`, missing/invalid `.dll.meta` errors, and `PackageAutoDetector` (folder -> folder, folder -> `.dll`, namespace collision rejection, project-root resolution from `<project>` or `<project>/Assets`, interactive confirmation/rejection/manual/dry-run flows, applying multiple pairs in one session, broken `.dll -> Folder` detection, and ranked multi-candidate selection where the user rejects the top match and picks `#2` from the numbered list).
+It covers RFC 1320 MD4 vectors, the known `TMPro.TextMeshProUGUI` Unity DLL `fileID` (`1453722849`), C# namespace/comment/string parsing, all mapping modes end-to-end, `--dry-run`, missing/invalid `.dll.meta` errors, and `PackageAutoDetector` (folder -> folder, folder -> `.dll`, namespace collision rejection, project-root resolution from `<project>` or `<project>/Assets`, interactive confirmation/rejection/manual/dry-run flows, applying multiple pairs in one session, broken `.dll -> Folder` detection, ranked multi-candidate selection where the user rejects the top match and picks `#2` from the numbered list, deterministic partial-class priority (preferring `InventoryPanel.cs` over an alphabetically earlier `A_InventoryPanel_Private.cs` with 0 conflict warnings, and warning on same-tier ties), and concise default vs `-v`/`--verbose` planning output).
 
 ### Recovering ScriptableObject/asset script references in the Unity Editor
 After rewriting GUIDs/fileIDs, some already-serialized assets (especially `ScriptableObject` `.asset` files) can keep stale `m_Script` references until Unity reserializes them. Add this static editor class under `Assets/Editor/ResaveAllAssetsTool.cs` and run **Tools → Resave All Assets**:

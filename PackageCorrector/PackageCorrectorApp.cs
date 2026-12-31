@@ -29,6 +29,7 @@ public static class PackageCorrectorApp
         }
 
         bool dryRun = false;
+        bool verbose = false;
         var positionalArgs = new List<string>(3);
 
         foreach (string arg in args)
@@ -36,6 +37,10 @@ public static class PackageCorrectorApp
             if (arg == "--dry-run")
             {
                 dryRun = true;
+            }
+            else if (arg is "-v" or "--verbose")
+            {
+                verbose = true;
             }
             else
             {
@@ -45,13 +50,14 @@ public static class PackageCorrectorApp
 
         return positionalArgs.Count switch
         {
-            0 => RunInteractiveAuto(dryRun),
-            1 => RunAutoForProject(NormalizePath(positionalArgs[0]), dryRun),
+            0 => RunInteractiveAuto(dryRun, verbose),
+            1 => RunAutoForProject(NormalizePath(positionalArgs[0]), dryRun, verbose),
             3 => RunExplicitPaths(
                 NormalizePath(positionalArgs[0]),
                 NormalizePath(positionalArgs[1]),
                 NormalizePath(positionalArgs[2]),
-                dryRun),
+                dryRun,
+                verbose),
             _ => ShowArgumentError(),
         };
     }
@@ -67,7 +73,8 @@ public static class PackageCorrectorApp
         string incorrectPackagePath,
         string correctPackagePath,
         string unityAssetsPath,
-        bool dryRun)
+        bool dryRun,
+        bool verbose)
     {
         if (!TryResolvePackage("Decompiled package path", incorrectPackagePath, out PackageInput? incorrect) ||
             !TryResolvePackage("Actual package path", correctPackagePath, out PackageInput? correct) ||
@@ -81,17 +88,15 @@ public static class PackageCorrectorApp
         CorrectionPlan plan;
         try
         {
-            plan = CorrectionPlanner.BuildPlan(
-                incorrect,
-                correct,
-                mapping => Console.WriteLine($"Mapped: {mapping.IncorrectGuid} -> {mapping.CorrectGuid} ({mapping.RelativePath})"),
-                warning => Console.Error.WriteLine($"Warning: {warning}"));
+            plan = BuildPlanWithCallbacks(incorrect, correct, verbose);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or BadImageFormatException)
         {
             Console.Error.WriteLine($"Error: {ex.Message}");
             return 1;
         }
+
+        PrintPlanSummary(plan, incorrect, correct, verbose);
 
         if (plan.MappingCount == 0)
         {
@@ -103,7 +108,39 @@ public static class PackageCorrectorApp
         return ExecutePlan(unityAssetsPath, plan, dryRun, excludedPaths);
     }
 
-    private static int RunInteractiveAuto(bool dryRun)
+    private static CorrectionPlan BuildPlanWithCallbacks(
+        PackageInput incorrect,
+        PackageInput correct,
+        bool verbose) =>
+        CorrectionPlanner.BuildPlan(
+            incorrect,
+            correct,
+            verbose
+                ? mapping => Console.WriteLine($"Mapped: {mapping.IncorrectGuid} -> {mapping.CorrectGuid} ({mapping.RelativePath})")
+                : null,
+            warning => Console.Error.WriteLine($"Warning: {warning}"),
+            verbose ? detail => Console.WriteLine(detail) : null);
+
+    private static void PrintPlanSummary(
+        CorrectionPlan plan,
+        PackageInput incorrect,
+        PackageInput correct,
+        bool verbose)
+    {
+        string verboseHint = verbose ? string.Empty : "; run with --verbose for details";
+        if (incorrect.IsDll != correct.IsDll)
+        {
+            Console.WriteLine(
+                $"Mapped {plan.MappingCount} type(s) " +
+                $"(skipped {plan.SkippedScriptCount} unmatched/non-type script(s){verboseHint})");
+        }
+        else
+        {
+            Console.WriteLine($"Mapped {plan.MappingCount} file(s){verboseHint}");
+        }
+    }
+
+    private static int RunInteractiveAuto(bool dryRun, bool verbose)
     {
         string? projectRoot = null;
 
@@ -113,7 +150,7 @@ public static class PackageCorrectorApp
             ConfirmationAnswer answer = AskConfirmation("Use this Unity project? [Y/n]");
             if (answer == ConfirmationAnswer.Manual)
             {
-                return RunManualInteractive(dryRun);
+                return RunManualInteractive(dryRun, verbose);
             }
 
             if (answer == ConfirmationAnswer.EndOfInput)
@@ -133,7 +170,7 @@ public static class PackageCorrectorApp
             {
                 if (manualRequested)
                 {
-                    return RunManualInteractive(dryRun);
+                    return RunManualInteractive(dryRun, verbose);
                 }
 
                 return aborted ? 1 : 0;
@@ -142,10 +179,10 @@ public static class PackageCorrectorApp
             projectRoot = promptedProject;
         }
 
-        return RunAutoDetection(projectRoot, dryRun);
+        return RunAutoDetection(projectRoot, dryRun, verbose);
     }
 
-    private static int RunAutoForProject(string projectPath, bool dryRun)
+    private static int RunAutoForProject(string projectPath, bool dryRun, bool verbose)
     {
         if (!PackageAutoDetector.TryResolveUnityProject(projectPath, out string projectRoot))
         {
@@ -154,7 +191,7 @@ public static class PackageCorrectorApp
             return 1;
         }
 
-        return RunAutoDetection(projectRoot, dryRun);
+        return RunAutoDetection(projectRoot, dryRun, verbose);
     }
 
     private static bool TryPromptUnityProject(out string projectRoot, out bool manualRequested, out bool aborted)
@@ -194,7 +231,7 @@ public static class PackageCorrectorApp
         }
     }
 
-    private static int RunAutoDetection(string projectRoot, bool dryRun)
+    private static int RunAutoDetection(string projectRoot, bool dryRun, bool verbose)
     {
         string assetsPath = System.IO.Path.Combine(projectRoot, "Assets");
         Console.WriteLine();
@@ -219,12 +256,12 @@ public static class PackageCorrectorApp
         {
             Console.WriteLine("No package pairs were auto-detected.");
             Console.WriteLine("Falling back to manual 3-path entry.");
-            return RunManualInteractive(dryRun);
+            return RunManualInteractive(dryRun, verbose);
         }
 
         Console.WriteLine();
         Console.WriteLine($"Detected {sources.Count} package pair(s):");
-        return ConfirmAndRunSources(assetsPath, sources, dryRun);
+        return ConfirmAndRunSources(assetsPath, sources, dryRun, verbose);
     }
 
     private static string FormatMatchStats(DetectedPackagePair pair) =>
@@ -273,7 +310,8 @@ public static class PackageCorrectorApp
     private static int ConfirmAndRunSources(
         string assetsPath,
         List<DetectedPackageSource> sources,
-        bool dryRun)
+        bool dryRun,
+        bool verbose)
     {
         var selected = new List<DetectedPackagePair>();
         bool sessionDryRun = dryRun;
@@ -310,7 +348,7 @@ public static class PackageCorrectorApp
 
                     if (outcome == CandidateListOutcome.ManualEntry)
                     {
-                        return RunManualInteractive(sessionDryRun);
+                        return RunManualInteractive(sessionDryRun, verbose);
                     }
 
                     break;
@@ -344,7 +382,7 @@ public static class PackageCorrectorApp
 
                 if (IsManualChoice(choice))
                 {
-                    return RunManualInteractive(sessionDryRun);
+                    return RunManualInteractive(sessionDryRun, verbose);
                 }
 
                 Console.WriteLine("Please enter y, n, s, a, d, or m.");
@@ -355,7 +393,7 @@ public static class PackageCorrectorApp
         {
             Console.WriteLine();
             Console.WriteLine("No package pairs approved. Falling back to manual 3-path entry.");
-            return RunManualInteractive(sessionDryRun);
+            return RunManualInteractive(sessionDryRun, verbose);
         }
 
         Console.WriteLine();
@@ -366,7 +404,7 @@ public static class PackageCorrectorApp
         ConfirmationAnswer assetAnswer = AskConfirmation(assetPrompt);
         if (assetAnswer == ConfirmationAnswer.Manual)
         {
-            return RunManualInteractive(sessionDryRun);
+            return RunManualInteractive(sessionDryRun, verbose);
         }
 
         if (assetAnswer == ConfirmationAnswer.EndOfInput)
@@ -380,7 +418,7 @@ public static class PackageCorrectorApp
             return 0;
         }
 
-        return ApplyDetectedPairs(assetsPath, selected, sessionDryRun);
+        return ApplyDetectedPairs(assetsPath, selected, sessionDryRun, verbose);
     }
 
     private static CandidateListOutcome ChooseFromCandidateList(
@@ -523,7 +561,11 @@ public static class PackageCorrectorApp
         }
     }
 
-    private static int ApplyDetectedPairs(string assetsPath, List<DetectedPackagePair> selected, bool dryRun)
+    private static int ApplyDetectedPairs(
+        string assetsPath,
+        List<DetectedPackagePair> selected,
+        bool dryRun,
+        bool verbose)
     {
         Console.WriteLine();
         Console.WriteLine("Building mapping rules...");
@@ -543,17 +585,15 @@ public static class PackageCorrectorApp
             CorrectionPlan plan;
             try
             {
-                plan = CorrectionPlanner.BuildPlan(
-                    incorrect,
-                    correct,
-                    mapping => Console.WriteLine($"Mapped: {mapping.IncorrectGuid} -> {mapping.CorrectGuid} ({mapping.RelativePath})"),
-                    warning => Console.Error.WriteLine($"Warning: {warning}"));
+                plan = BuildPlanWithCallbacks(incorrect, correct, verbose);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or BadImageFormatException)
             {
                 Console.Error.WriteLine($"Error: {ex.Message}");
                 return 1;
             }
+
+            PrintPlanSummary(plan, incorrect, correct, verbose);
 
             if (plan.MappingCount == 0)
             {
@@ -692,7 +732,7 @@ public static class PackageCorrectorApp
         return 0;
     }
 
-    private static int RunManualInteractive(bool dryRun)
+    private static int RunManualInteractive(bool dryRun, bool verbose)
     {
         Console.WriteLine();
         Console.WriteLine("Manual path entry:");
@@ -703,7 +743,7 @@ public static class PackageCorrectorApp
         string unityAssetsPath = NormalizePath(PromptForPath(
             "Give the path to the Unity project's 'Assets' folder '/Assets':"));
 
-        return RunExplicitPaths(incorrectPackagePath, correctPackagePath, unityAssetsPath, dryRun);
+        return RunExplicitPaths(incorrectPackagePath, correctPackagePath, unityAssetsPath, dryRun, verbose);
     }
 
     private static ConfirmationAnswer AskConfirmation(string prompt)
@@ -794,9 +834,9 @@ public static class PackageCorrectorApp
     private static void PrintUsage()
     {
         Console.WriteLine("Usage:");
-        Console.WriteLine("  PackageCorrector");
-        Console.WriteLine("  PackageCorrector <unityProjectPath> [--dry-run]");
-        Console.WriteLine("  PackageCorrector <decompiledPackagePath|dllPath> <actualPackagePath|dllPath> <unityAssetsPath> [--dry-run]");
+        Console.WriteLine("  PackageCorrector [-v|--verbose]");
+        Console.WriteLine("  PackageCorrector <unityProjectPath> [--dry-run] [-v|--verbose]");
+        Console.WriteLine("  PackageCorrector <decompiledPackagePath|dllPath> <actualPackagePath|dllPath> <unityAssetsPath> [--dry-run] [-v|--verbose]");
         Console.WriteLine();
         Console.WriteLine("Invocation modes:");
         Console.WriteLine("  0 args   Interactive auto mode. Detects a Unity project from the current directory or an ancestor,");
@@ -828,7 +868,10 @@ public static class PackageCorrectorApp
         Console.WriteLine("  .dll -> Folder         Rewrite Unity DLL script references back to CS script references.");
         Console.WriteLine();
         Console.WriteLine("Options:");
-        Console.WriteLine("  --dry-run    Report which files would be modified without writing changes.");
-        Console.WriteLine("  -h, --help   Show this help message.");
+        Console.WriteLine("  --dry-run        Report which files would be modified without writing changes.");
+        Console.WriteLine("  -v, --verbose    Show per-file planning details (mapped entries, skipped scripts, partial-class");
+        Console.WriteLine("                   resolution notes, and filename-mismatch notes). By default only concise");
+        Console.WriteLine("                   summaries and real warnings/errors are printed.");
+        Console.WriteLine("  -h, --help       Show this help message.");
     }
 }

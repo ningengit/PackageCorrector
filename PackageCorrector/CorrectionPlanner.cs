@@ -10,11 +10,18 @@ public static class CorrectionPlanner
 {
     private sealed record ScriptSource(string CsPath, string RelativePath, string Guid);
 
+    private sealed record DllToFolderCandidate(
+        ScriptSource Script,
+        int Tier,
+        int OldFileId,
+        string NewGuid);
+
     public static CorrectionPlan BuildPlan(
         PackageInput incorrect,
         PackageInput correct,
         Action<GuidMapping>? onMapped = null,
-        Action<string>? onWarning = null)
+        Action<string>? onWarning = null,
+        Action<string>? onDetail = null)
     {
         if (incorrect.IsDll && correct.IsDll)
         {
@@ -23,12 +30,12 @@ public static class CorrectionPlanner
 
         if (!incorrect.IsDll && correct.IsDll)
         {
-            return BuildFolderToDll(incorrect, correct, onMapped, onWarning);
+            return BuildFolderToDll(incorrect, correct, onMapped, onWarning, onDetail);
         }
 
         if (incorrect.IsDll && !correct.IsDll)
         {
-            return BuildDllToFolder(incorrect, correct, onMapped, onWarning);
+            return BuildDllToFolder(incorrect, correct, onMapped, onWarning, onDetail);
         }
 
         Dictionary<string, string> guidMap = GuidCorrector.BuildGuidMap(
@@ -64,7 +71,8 @@ public static class CorrectionPlanner
         PackageInput incorrect,
         PackageInput correct,
         Action<GuidMapping>? onMapped,
-        Action<string>? onWarning)
+        Action<string>? onWarning,
+        Action<string>? onDetail)
     {
         string dllGuid = RequireDllGuid(correct);
         List<DllTypeDefinition> dllTypes = DllMetadataReader.ReadTypes(correct.Path);
@@ -72,18 +80,21 @@ public static class CorrectionPlanner
 
         var rules = new List<ScriptReferenceRule>();
         var ruleIndex = new Dictionary<string, ScriptReferenceRule>(StringComparer.OrdinalIgnoreCase);
+        int skippedScripts = 0;
 
         foreach (ScriptSource script in scripts)
         {
-            CsTypeDeclaration? csType = ReadScriptType(script, onWarning);
+            CsTypeDeclaration? csType = ReadScriptType(script, onWarning, onDetail);
             if (csType is null)
             {
+                skippedScripts++;
                 continue;
             }
 
-            DllTypeDefinition? match = MatchDllType(csType, dllTypes, script.RelativePath, onWarning);
+            DllTypeDefinition? match = MatchDllType(csType, dllTypes, script.RelativePath, onWarning, onDetail);
             if (match is null)
             {
+                skippedScripts++;
                 continue;
             }
 
@@ -97,47 +108,124 @@ public static class CorrectionPlanner
             AddScriptRule(rules, ruleIndex, rule, script.RelativePath, onMapped, onWarning);
         }
 
-        return new CorrectionPlan(new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), rules);
+        return new CorrectionPlan(
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+            rules,
+            skippedScripts);
     }
 
     private static CorrectionPlan BuildDllToFolder(
         PackageInput incorrect,
         PackageInput correct,
         Action<GuidMapping>? onMapped,
-        Action<string>? onWarning)
+        Action<string>? onWarning,
+        Action<string>? onDetail)
     {
         string dllGuid = RequireDllGuid(incorrect);
         List<DllTypeDefinition> dllTypes = DllMetadataReader.ReadTypes(incorrect.Path);
         List<ScriptSource> scripts = ReadFolderScripts(correct.Path, onWarning);
 
-        var rules = new List<ScriptReferenceRule>();
-        var ruleIndex = new Dictionary<string, ScriptReferenceRule>(StringComparer.OrdinalIgnoreCase);
+        var candidatesByKey = new Dictionary<(int FileId, string Guid), List<DllToFolderCandidate>>();
+        int skippedScripts = 0;
 
         foreach (ScriptSource script in scripts)
         {
-            CsTypeDeclaration? csType = ReadScriptType(script, onWarning);
+            CsTypeDeclaration? csType = ReadScriptType(script, onWarning, onDetail);
             if (csType is null)
             {
+                skippedScripts++;
                 continue;
             }
 
-            DllTypeDefinition? match = MatchDllType(csType, dllTypes, script.RelativePath, onWarning);
+            DllTypeDefinition? match = MatchDllType(csType, dllTypes, script.RelativePath, onWarning, onDetail);
             if (match is null)
             {
+                skippedScripts++;
                 continue;
             }
 
             int incorrectFileId = UnityFileId.ComputeDllFileId(match.Namespace, match.Name);
-            var rule = new ScriptReferenceRule(
-                incorrectFileId,
-                dllGuid,
-                UnityFileId.ScriptFileId,
-                script.Guid);
+            var key = (incorrectFileId, dllGuid);
+            if (!candidatesByKey.TryGetValue(key, out List<DllToFolderCandidate>? group))
+            {
+                group = [];
+                candidatesByKey[key] = group;
+            }
 
-            AddScriptRule(rules, ruleIndex, rule, script.RelativePath, onMapped, onWarning);
+            group.Add(new DllToFolderCandidate(
+                script,
+                GetFileNameMatchTier(script.CsPath, csType.Name),
+                incorrectFileId,
+                script.Guid));
         }
 
-        return new CorrectionPlan(new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), rules);
+        var rules = new List<ScriptReferenceRule>();
+        var ruleIndex = new Dictionary<string, ScriptReferenceRule>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (KeyValuePair<(int FileId, string Guid), List<DllToFolderCandidate>> entry in candidatesByKey
+                     .OrderBy(static pair => pair.Key.FileId)
+                     .ThenBy(static pair => pair.Key.Guid, StringComparer.Ordinal))
+        {
+            List<DllToFolderCandidate> candidates = entry.Value;
+            int bestTier = candidates.Min(static candidate => candidate.Tier);
+            List<DllToFolderCandidate> bestCandidates = candidates
+                .Where(candidate => candidate.Tier == bestTier)
+                .ToList();
+            bestCandidates.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.Script.RelativePath, b.Script.RelativePath));
+
+            DllToFolderCandidate chosen = bestCandidates[0];
+
+            if (bestCandidates.Count > 1)
+            {
+                string others = string.Join(
+                    ", ",
+                    bestCandidates.Skip(1).Select(static candidate => $"'{candidate.Script.RelativePath}'"));
+                onWarning?.Invoke(
+                    $"Conflicting script mapping for fileID {chosen.OldFileId}, guid {entry.Key.Guid}: " +
+                    $"multiple matching .cs files at the same priority (using '{chosen.Script.RelativePath}' over {others}).");
+            }
+            else if (candidates.Count > 1)
+            {
+                string others = string.Join(
+                    ", ",
+                    candidates
+                        .Where(candidate => !ReferenceEquals(candidate, chosen))
+                        .OrderBy(static candidate => candidate.Tier)
+                        .ThenBy(static candidate => candidate.Script.RelativePath, StringComparer.Ordinal)
+                        .Select(static candidate => $"'{candidate.Script.RelativePath}' (priority {candidate.Tier})"));
+                onDetail?.Invoke(
+                    $"Partial class resolution for fileID {chosen.OldFileId}, guid {entry.Key.Guid}: " +
+                    $"using '{chosen.Script.RelativePath}' (priority {chosen.Tier}) over {others}.");
+            }
+
+            var rule = new ScriptReferenceRule(
+                chosen.OldFileId,
+                entry.Key.Guid,
+                UnityFileId.ScriptFileId,
+                chosen.NewGuid);
+            AddScriptRule(rules, ruleIndex, rule, chosen.Script.RelativePath, onMapped, onWarning);
+        }
+
+        return new CorrectionPlan(
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+            rules,
+            skippedScripts);
+    }
+
+    private static int GetFileNameMatchTier(string csPath, string typeName)
+    {
+        string stem = Path.GetFileNameWithoutExtension(csPath);
+        if (string.Equals(stem, typeName, StringComparison.Ordinal))
+        {
+            return 0;
+        }
+
+        if (string.Equals(stem, typeName, StringComparison.OrdinalIgnoreCase))
+        {
+            return 1;
+        }
+
+        return 2;
     }
 
     private static string RequireDllGuid(PackageInput input) =>
@@ -177,6 +265,7 @@ public static class CorrectionPlanner
 
             if (guid is null)
             {
+                onWarning?.Invoke($"Missing or invalid GUID in .meta file '{metaPath}'; skipping.");
                 continue;
             }
 
@@ -187,7 +276,10 @@ public static class CorrectionPlanner
         return scripts;
     }
 
-    private static CsTypeDeclaration? ReadScriptType(ScriptSource script, Action<string>? onWarning)
+    private static CsTypeDeclaration? ReadScriptType(
+        ScriptSource script,
+        Action<string>? onWarning,
+        Action<string>? onDetail)
     {
         string source;
         try
@@ -203,13 +295,13 @@ public static class CorrectionPlanner
         CsTypeDeclaration? type = CsParser.ResolveScriptType(script.CsPath, source, out bool matchesFileName);
         if (type is null)
         {
-            onWarning?.Invoke($"No class/struct/interface/enum declaration found in '{script.RelativePath}'; skipping.");
+            onDetail?.Invoke($"No class/struct/interface/enum declaration found in '{script.RelativePath}'; skipping.");
             return null;
         }
 
         if (!matchesFileName)
         {
-            onWarning?.Invoke(
+            onDetail?.Invoke(
                 $"Type '{type.Name}' in '{script.RelativePath}' does not match the file name (Unity prefers matching names); using it as the script's primary type.");
         }
 
@@ -220,7 +312,8 @@ public static class CorrectionPlanner
         CsTypeDeclaration csType,
         List<DllTypeDefinition> dllTypes,
         string scriptPath,
-        Action<string>? onWarning)
+        Action<string>? onWarning,
+        Action<string>? onDetail)
     {
         foreach (DllTypeDefinition type in dllTypes)
         {
@@ -255,7 +348,7 @@ public static class CorrectionPlanner
         else
         {
             string fullName = csType.Namespace.Length == 0 ? csType.Name : csType.Namespace + "." + csType.Name;
-            onWarning?.Invoke($"No matching type in the DLL for '{fullName}' ('{scriptPath}'); skipping.");
+            onDetail?.Invoke($"No matching type in the DLL for '{fullName}' ('{scriptPath}'); skipping.");
         }
 
         return null;
