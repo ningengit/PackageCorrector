@@ -17,7 +17,8 @@ public sealed record DetectedPackagePair(
     double MatchPercentage,
     int ExactNamespaceMatchCount,
     int MetaFilenameOverlap,
-    IReadOnlyList<string> SampleMatchedTypes)
+    IReadOnlyList<string> SampleMatchedTypes,
+    bool IsShaderPair = false)
 {
     public string ModeDisplay => Mode switch
     {
@@ -29,7 +30,7 @@ public sealed record DetectedPackagePair(
 
     public bool BrokenIsDll => Mode is PackageMappingMode.DllToFolder or PackageMappingMode.DllToDll;
 
-    public string MatchedItemKind => BrokenIsDll ? "types" : "scripts";
+    public string MatchedItemKind => IsShaderPair ? "shaders" : BrokenIsDll ? "types" : "scripts";
 }
 
 public sealed record DetectedPackageSource(
@@ -62,6 +63,20 @@ public static class PackageAutoDetector
 
     private sealed record ScriptEntry(CsTypeDeclaration? Type);
 
+    private sealed record ShaderEntry(string ShaderName, bool IsDummy);
+
+    private sealed record ShaderFolderInfo(
+        List<ShaderEntry> Entries,
+        HashSet<string> Names,
+        bool HasDummy)
+    {
+        public int Count => Entries.Count;
+    }
+
+    private sealed record AssetsShaderFolders(
+        List<string> BrokenDirectories,
+        List<string> ActualDirectories);
+
     private sealed record FolderSignature(
         List<ScriptEntry> Scripts,
         HashSet<TypeKey> TypeKeys,
@@ -73,14 +88,17 @@ public static class PackageAutoDetector
         PackageInput Input,
         FolderSignature? Folder,
         List<TypeKey>? DllTypes,
-        int TotalCount);
+        int TotalCount,
+        ShaderFolderInfo? Shaders = null);
 
     private sealed record ActualCandidate(
         string Path,
         bool IsDll,
         PackageInput Input,
         FolderSignature? Folder,
-        HashSet<TypeKey>? DllTypeKeys);
+        HashSet<TypeKey>? DllTypeKeys,
+        ShaderFolderInfo? Shaders = null,
+        bool AssetsShaderOnly = false);
 
     public static string? ResolveUnityProjectPath(string path) =>
         TryResolveUnityProject(path, out string projectRoot) ? projectRoot : null;
@@ -147,8 +165,9 @@ public static class PackageAutoDetector
         Action<string>? onWarning = null)
     {
         string root = TrimPath(Path.GetFullPath(projectRoot));
-        var brokenSources = DiscoverBrokenSources(root, onWarning);
-        var actualCandidates = DiscoverActualCandidates(root, onWarning);
+        AssetsShaderFolders shaderFolders = DiscoverAssetsShaderFolders(root, onWarning);
+        var brokenSources = DiscoverBrokenSources(root, shaderFolders, onWarning);
+        var actualCandidates = DiscoverActualCandidates(root, shaderFolders, onWarning);
         var results = new List<DetectedPackageSource>();
 
         foreach (BrokenSource broken in brokenSources)
@@ -162,7 +181,26 @@ public static class PackageAutoDetector
                     continue;
                 }
 
-                DetectedPackagePair? candidate = EvaluateCandidate(broken, actual, onWarning);
+                DetectedPackagePair? candidate;
+                if (broken.Shaders is not null)
+                {
+                    if (actual.IsDll || actual.Shaders is null || actual.Shaders.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    candidate = EvaluateShaderCandidate(broken, actual, onWarning);
+                }
+                else
+                {
+                    if (actual.AssetsShaderOnly)
+                    {
+                        continue;
+                    }
+
+                    candidate = EvaluateCandidate(broken, actual, onWarning);
+                }
+
                 if (candidate is not null)
                 {
                     candidates.Add(candidate);
@@ -172,6 +210,25 @@ public static class PackageAutoDetector
             if (candidates.Count == 0)
             {
                 continue;
+            }
+
+            if (broken.Shaders is not null && candidates.Count > 1)
+            {
+                // A shared Assets/Shader folder can contain dummy shaders from several packages.
+                // When no single actual candidate covers every shader in the folder, score
+                // coverage against each candidate's matched shader count instead.
+                int bestMatchCount = candidates.Max(static candidate => candidate.MatchCount);
+                if (bestMatchCount < broken.TotalCount)
+                {
+                    for (int index = 0; index < candidates.Count; index++)
+                    {
+                        candidates[index] = candidates[index] with
+                        {
+                            TotalScripts = candidates[index].MatchCount,
+                            MatchPercentage = 100.0,
+                        };
+                    }
+                }
             }
 
             candidates.Sort(CompareCandidates);
@@ -270,7 +327,10 @@ public static class PackageAutoDetector
         return roots;
     }
 
-    private static List<BrokenSource> DiscoverBrokenSources(string projectRoot, Action<string>? onWarning)
+    private static List<BrokenSource> DiscoverBrokenSources(
+        string projectRoot,
+        AssetsShaderFolders shaderFolders,
+        Action<string>? onWarning)
     {
         var sources = new List<BrokenSource>();
         var seenPaths = new HashSet<string>(PathComparer);
@@ -327,8 +387,215 @@ public static class PackageAutoDetector
             }
         }
 
+        foreach (string directory in shaderFolders.BrokenDirectories)
+        {
+            string fullPath = TrimPath(Path.GetFullPath(directory));
+            if (!seenPaths.Add(fullPath))
+            {
+                continue;
+            }
+
+            if (!PackageInput.TryResolve(fullPath, out PackageInput? input, out _) || input is null)
+            {
+                continue;
+            }
+
+            // Broken shader folders are directories that directly contain dummy-exported .shader files.
+            ShaderFolderInfo shaders = ReadShaderFolderInfo(
+                fullPath,
+                recursive: false,
+                excludeDummy: false,
+                onWarning);
+            if (!shaders.HasDummy || shaders.Count == 0)
+            {
+                continue;
+            }
+
+            sources.Add(new BrokenSource(
+                fullPath,
+                false,
+                input,
+                null,
+                null,
+                shaders.Count,
+                shaders));
+        }
+
         sources.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.Path, b.Path));
         return sources;
+    }
+
+    private static AssetsShaderFolders DiscoverAssetsShaderFolders(string projectRoot, Action<string>? onWarning)
+    {
+        string assets = Path.Combine(projectRoot, "Assets");
+        if (!Directory.Exists(assets))
+        {
+            return new AssetsShaderFolders([], []);
+        }
+
+        var brokenDirectories = new HashSet<string>(PathComparer);
+        var dummyDirectories = new HashSet<string>(PathComparer);
+        var realDirectories = new HashSet<string>(PathComparer);
+
+        foreach (string shaderPath in SafeEnumerateFiles(assets, "*.shader", onWarning))
+        {
+            string fullPath = TrimPath(Path.GetFullPath(shaderPath));
+            if (!fullPath.EndsWith(".shader", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string? directory = Path.GetDirectoryName(fullPath);
+            if (string.IsNullOrEmpty(directory))
+            {
+                continue;
+            }
+
+            string fullDirectory = TrimPath(Path.GetFullPath(directory));
+            ShaderInfo info;
+            try
+            {
+                info = ShaderParser.Parse(File.ReadAllText(fullPath));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                onWarning?.Invoke($"Could not read '{fullPath}': {ex.Message}");
+                continue;
+            }
+
+            if (info.IsDummyExport)
+            {
+                brokenDirectories.Add(fullDirectory);
+                dummyDirectories.Add(fullDirectory);
+            }
+            else if (!string.IsNullOrEmpty(info.ShaderName))
+            {
+                realDirectories.Add(fullDirectory);
+            }
+        }
+
+        // A folder containing dummy shaders is a broken source, never an actual shader target.
+        realDirectories.ExceptWith(dummyDirectories);
+
+        // Collapse nested real shader folders to their topmost shader root to avoid duplicate candidates.
+        var actualDirectories = new List<string>();
+        foreach (string directory in realDirectories
+                     .OrderBy(static path => path.Length)
+                     .ThenBy(static path => path, StringComparer.Ordinal))
+        {
+            if (actualDirectories.Any(existing => IsSameOrUnder(directory, existing)))
+            {
+                continue;
+            }
+
+            actualDirectories.RemoveAll(existing => IsSameOrUnder(existing, directory));
+            actualDirectories.Add(directory);
+        }
+
+        actualDirectories.Sort(StringComparer.Ordinal);
+        var brokenList = brokenDirectories.OrderBy(static path => path, StringComparer.Ordinal).ToList();
+        return new AssetsShaderFolders(brokenList, actualDirectories);
+    }
+
+    private static ShaderFolderInfo ReadShaderFolderInfo(
+        string folder,
+        bool recursive,
+        bool excludeDummy,
+        Action<string>? onWarning)
+    {
+        var entries = new List<ShaderEntry>();
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        bool hasDummy = false;
+
+        IEnumerable<string> shaderPaths = recursive
+            ? SafeEnumerateFiles(folder, "*.shader", onWarning)
+            : SafeEnumerateTopLevelFiles(folder, "*.shader", onWarning);
+
+        foreach (string shaderPath in shaderPaths)
+        {
+            string fullPath = TrimPath(Path.GetFullPath(shaderPath));
+            if (!fullPath.EndsWith(".shader", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string metaPath = fullPath + ".meta";
+            if (!File.Exists(metaPath))
+            {
+                continue;
+            }
+
+            try
+            {
+                if (GuidCorrector.ReadGuidFromMeta(metaPath) is null)
+                {
+                    continue;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                onWarning?.Invoke($"Could not read '{metaPath}': {ex.Message}");
+                continue;
+            }
+
+            ShaderInfo info;
+            try
+            {
+                info = ShaderParser.Parse(File.ReadAllText(fullPath));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                onWarning?.Invoke($"Could not read '{fullPath}': {ex.Message}");
+                continue;
+            }
+
+            if (info.IsDummyExport)
+            {
+                hasDummy = true;
+                if (excludeDummy)
+                {
+                    continue;
+                }
+            }
+
+            if (string.IsNullOrEmpty(info.ShaderName))
+            {
+                continue;
+            }
+
+            entries.Add(new ShaderEntry(info.ShaderName, info.IsDummyExport));
+            names.Add(info.ShaderName);
+        }
+
+        entries.Sort(static (a, b) =>
+        {
+            int comparison = StringComparer.Ordinal.Compare(a.ShaderName, b.ShaderName);
+            return comparison != 0 ? comparison : a.IsDummy.CompareTo(b.IsDummy);
+        });
+
+        return new ShaderFolderInfo(entries, names, hasDummy);
+    }
+
+    private static IEnumerable<string> SafeEnumerateTopLevelFiles(
+        string directory,
+        string pattern,
+        Action<string>? onWarning)
+    {
+        string[] files;
+        try
+        {
+            files = Directory.GetFiles(directory, pattern, SearchOption.TopDirectoryOnly);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            onWarning?.Invoke($"Could not access '{directory}': {ex.Message}");
+            yield break;
+        }
+
+        foreach (string file in files)
+        {
+            yield return file;
+        }
     }
 
     private static bool TryReadDllTypes(
@@ -382,7 +649,10 @@ public static class PackageAutoDetector
         return true;
     }
 
-    private static List<ActualCandidate> DiscoverActualCandidates(string projectRoot, Action<string>? onWarning)
+    private static List<ActualCandidate> DiscoverActualCandidates(
+        string projectRoot,
+        AssetsShaderFolders shaderFolders,
+        Action<string>? onWarning)
     {
         var candidates = new List<ActualCandidate>();
         var seenPaths = new HashSet<string>(PathComparer);
@@ -410,7 +680,12 @@ public static class PackageAutoDetector
                 }
 
                 FolderSignature signature = ReadFolderSignature(fullPath, includeNestedDlls: true, onWarning);
-                candidates.Add(new ActualCandidate(fullPath, false, input, signature, null));
+                ShaderFolderInfo shaders = ReadShaderFolderInfo(
+                    fullPath,
+                    recursive: true,
+                    excludeDummy: false,
+                    onWarning);
+                candidates.Add(new ActualCandidate(fullPath, false, input, signature, null, shaders));
             }
         }
 
@@ -449,7 +724,104 @@ public static class PackageAutoDetector
             }
         }
 
+        // Non-dummy shader folders under Assets are actual candidates only for broken dummy-shader folders.
+        foreach (string directory in shaderFolders.ActualDirectories)
+        {
+            string fullPath = TrimPath(Path.GetFullPath(directory));
+            if (!seenPaths.Add(fullPath))
+            {
+                continue;
+            }
+
+            if (!PackageInput.TryResolve(fullPath, out PackageInput? input, out _) || input is null)
+            {
+                continue;
+            }
+
+            ShaderFolderInfo shaders = ReadShaderFolderInfo(
+                fullPath,
+                recursive: true,
+                excludeDummy: true,
+                onWarning);
+            if (shaders.Count == 0)
+            {
+                continue;
+            }
+
+            candidates.Add(new ActualCandidate(fullPath, false, input, null, null, shaders, AssetsShaderOnly: true));
+        }
+
         return candidates;
+    }
+
+    private static DetectedPackagePair? EvaluateShaderCandidate(
+        BrokenSource broken,
+        ActualCandidate actual,
+        Action<string>? onWarning)
+    {
+        ShaderFolderInfo brokenShaders = broken.Shaders!;
+        ShaderFolderInfo actualShaders = actual.Shaders!;
+        if (actual.IsDll || brokenShaders.Count == 0 || actualShaders.Count == 0)
+        {
+            return null;
+        }
+
+        int matchCount = 0;
+        var samples = new List<string>();
+        var seenSamples = new HashSet<string>(StringComparer.Ordinal);
+        foreach (ShaderEntry entry in brokenShaders.Entries)
+        {
+            if (!actualShaders.Names.Contains(entry.ShaderName))
+            {
+                continue;
+            }
+
+            matchCount++;
+            if (samples.Count < 5)
+            {
+                string display = $"Shader \"{entry.ShaderName}\"";
+                if (seenSamples.Add(display))
+                {
+                    samples.Add(display);
+                }
+            }
+        }
+
+        if (matchCount == 0)
+        {
+            return null;
+        }
+
+        int denominator = broken.TotalCount;
+        double percentage = denominator > 0 ? 100.0 * matchCount / denominator : 0;
+
+        CorrectionPlan plan;
+        try
+        {
+            plan = CorrectionPlanner.BuildPlan(broken.Input, actual.Input);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or BadImageFormatException or InvalidOperationException)
+        {
+            onWarning?.Invoke($"Could not evaluate '{broken.Path}' -> '{actual.Path}': {ex.Message}");
+            return null;
+        }
+
+        if (plan.MappingCount == 0)
+        {
+            return null;
+        }
+
+        return new DetectedPackagePair(
+            broken.Path,
+            actual.Path,
+            PackageMappingMode.FolderToFolder,
+            matchCount,
+            denominator,
+            percentage,
+            matchCount,
+            0,
+            samples,
+            IsShaderPair: true);
     }
 
     private static FolderSignature ReadFolderSignature(

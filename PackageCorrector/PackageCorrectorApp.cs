@@ -134,6 +134,12 @@ public static class PackageCorrectorApp
                 $"Mapped {plan.MappingCount} type(s) " +
                 $"(skipped {plan.SkippedScriptCount} unmatched/non-type script(s){verboseHint})");
         }
+        else if (plan.ShaderNameMatchCount > 0)
+        {
+            Console.WriteLine(
+                $"Mapped {plan.MappingCount} file(s) " +
+                $"({plan.ShaderNameMatchCount} matched by ShaderLab name{verboseHint})");
+        }
         else
         {
             Console.WriteLine($"Mapped {plan.MappingCount} file(s){verboseHint}");
@@ -265,8 +271,11 @@ public static class PackageCorrectorApp
     }
 
     private static string FormatMatchStats(DetectedPackagePair pair) =>
-        $"{pair.MatchCount}/{pair.TotalScripts} {pair.MatchedItemKind} matched " +
-        $"({pair.MatchPercentage:0.#}%, {pair.ExactNamespaceMatchCount} exact namespace+class matches)";
+        pair.IsShaderPair
+            ? $"{pair.MatchCount}/{pair.TotalScripts} shaders matched " +
+              $"({pair.MatchPercentage:0.#}%, {pair.ExactNamespaceMatchCount} exact ShaderLab name matches)"
+            : $"{pair.MatchCount}/{pair.TotalScripts} {pair.MatchedItemKind} matched " +
+              $"({pair.MatchPercentage:0.#}%, {pair.ExactNamespaceMatchCount} exact namespace+class matches)";
 
     private static void DisplayBestMatch(DetectedPackageSource source, int index, int count)
     {
@@ -845,10 +854,12 @@ public static class PackageCorrectorApp
         Console.WriteLine("  3 args   Explicit non-interactive mode for scripts/automation (paths may be folders or .dll files).");
         Console.WriteLine();
         Console.WriteLine("Auto mode discovers broken package folders (Assets/Scripts/*, .asmdef folders, top-level");
-        Console.WriteLine("script folders) and broken .dll files anywhere under Assets (including Assets/Plugins),");
-        Console.WriteLine("each requiring a valid sibling .dll.meta. They are matched against package folders in");
-        Console.WriteLine("Library/PackageCache/* and Packages/* (their .cs scripts and any nested .dlls) and other");
-        Console.WriteLine("managed .dll files, ranked by exact Namespace.Class overlap and coverage of the broken source.");
+        Console.WriteLine("script folders), broken .dll files anywhere under Assets (including Assets/Plugins), and");
+        Console.WriteLine("dummy-exported .shader folders (marked with //DummyShaderTextExporter). Broken folders/dlls");
+        Console.WriteLine("are matched against package folders in Library/PackageCache/* and Packages/* (their .cs");
+        Console.WriteLine("scripts, shaders, and nested .dlls), other managed .dll files, and non-dummy shader folders");
+        Console.WriteLine("under Assets (only as targets for broken shaders), ranked by exact Namespace.Class or");
+        Console.WriteLine("ShaderLab name overlap and coverage of the broken source.");
         Console.WriteLine("For each broken source the #1 best match is shown; answer y to accept, n to pick from a");
         Console.WriteLine("numbered list of all matches (or enter a custom actual path), s to skip, a to accept all");
         Console.WriteLine("remaining top matches, d to toggle dry-run preview, or m for manual 3-path entry.");
@@ -862,7 +873,8 @@ public static class PackageCorrectorApp
         Console.WriteLine("  unityAssetsPath        The Unity project's 'Assets' folder (must be a directory).");
         Console.WriteLine();
         Console.WriteLine("Modes:");
-        Console.WriteLine("  Folder -> Folder       Match *.meta files by relative path, then unique filename.");
+        Console.WriteLine("  Folder -> Folder       Match *.meta files by relative path, then unique filename, then");
+        Console.WriteLine("                         remaining .shader files by exact ShaderLab Shader \"Name\".");
         Console.WriteLine("  .dll -> .dll           Map the decompiled DLL GUID directly to the actual DLL GUID.");
         Console.WriteLine("  Folder -> .dll         Rewrite CS script references (fileID 11500000) to Unity DLL script fileIDs.");
         Console.WriteLine("  .dll -> Folder         Rewrite Unity DLL script references back to CS script references.");

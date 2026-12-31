@@ -14,7 +14,10 @@ internal static class Program
         Run("MD4 RFC 1320 test vectors", TestMd4Rfc1320Vectors);
         Run("Unity DLL fileID known vector", TestUnityFileIdKnownVector);
         Run("C# parser namespaces/comments/strings", TestCsParser);
+        Run("ShaderLab header parser", TestShaderParser);
         Run("Folder -> Folder two-pass mapping unchanged", TestFolderToFolderEndToEnd);
+        Run("Folder -> Folder ShaderLab name match and material rewrite", TestFolderToFolderShaderNameMatch);
+        Run("Folder -> Folder ambiguous ShaderLab name warns and skips", TestFolderToFolderAmbiguousShaderName);
         Run("Folder -> .dll end-to-end", TestFolderToDllEndToEnd);
         Run(".dll -> Folder end-to-end", TestDllToFolderEndToEnd);
         Run(".dll -> .dll end-to-end", TestDllToDllEndToEnd);
@@ -31,6 +34,7 @@ internal static class Program
         Run("Interactive approves multiple pairs in one session", TestInteractiveMultiplePairs);
         Run("Auto-detect broken .dll -> package folder", TestAutoDetectorBrokenDllToPackageFolder);
         Run("Auto-detect ranks all matches and interactive picks #2", TestAutoDetectorRanksAndPicksSecondMatch);
+        Run("Auto-detect dummy shader folder -> real shader folder", TestAutoDetectorShaderFolders);
 
         Console.WriteLine();
         Console.WriteLine($"Passed: {_passed}, Failed: {_failed}");
@@ -134,6 +138,40 @@ internal static class Program
         AssertEqual("GlobalThing", globalTypes[0].Name, "global type name");
     }
 
+    private static void TestShaderParser()
+    {
+        ShaderInfo standard = ShaderParser.Parse("""
+            Shader "TextMeshPro/Distance Field"
+            {
+                Properties { _MainTex ("Font Texture", 2D) = "white" {} }
+                SubShader { Pass { } }
+            }
+            """);
+        AssertEqual("TextMeshPro/Distance Field", standard.ShaderName, "standard ShaderLab name");
+        AssertTrue(!standard.IsDummyExport, "normal shader is not a dummy export");
+
+        string commented = "\uFEFF// leading line comment\n/* block\n   comment */\n  sHaDeR /* inline */ \"Custom/Test Shader\"\n{\n}\n";
+        ShaderInfo parsed = ShaderParser.Parse(commented);
+        AssertEqual("Custom/Test Shader", parsed.ShaderName, "case-insensitive keyword with BOM and comments");
+        AssertTrue(!parsed.IsDummyExport, "commented shader is not a dummy export");
+
+        ShaderInfo dummy = ShaderParser.Parse("//DummyShaderTextExporter\nShader \"Dummy/Thing\"\n{\n}\n");
+        AssertTrue(dummy.IsDummyExport, "dummy export marker detected");
+        AssertEqual("Dummy/Thing", dummy.ShaderName, "dummy shader name parsed");
+
+        ShaderInfo body = ShaderParser.Parse("""
+            Shader "Header/Name"
+            {
+                // Shader "Wrong/BodyName"
+                SubShader { Pass { } }
+            }
+            """);
+        AssertEqual("Header/Name", body.ShaderName, "parser stops at the top-level declaration");
+
+        AssertTrue(ShaderParser.Parse("// no declaration here").ShaderName is null, "missing declaration returns null");
+        AssertTrue(ShaderParser.Parse("ShaderX \"Not/A/Keyword\"").ShaderName is null, "keyword must be a full identifier");
+    }
+
     private static void TestFolderToFolderEndToEnd()
     {
         string root = CreateTempDir();
@@ -173,6 +211,127 @@ internal static class Program
                 "first: {fileID: 11500000, guid: " + exactNewGuid + ", type: 3}\n" +
                 "second: {fileID: 11500000, guid: " + fallbackNewGuid + ", type: 3}\n";
             AssertEqual(expected, File.ReadAllText(assetPath), "folder -> folder GUID replacement");
+        }
+        finally
+        {
+            DeleteTempDir(root);
+        }
+    }
+
+    private static void TestFolderToFolderShaderNameMatch()
+    {
+        string root = CreateTempDir();
+        try
+        {
+            string assets = Path.Combine(root, "Assets");
+            string broken = Path.Combine(assets, "Shader");
+            string actual = Path.Combine(assets, "TextMesh Pro", "Shaders");
+            Directory.CreateDirectory(broken);
+            Directory.CreateDirectory(actual);
+            Directory.CreateDirectory(Path.Combine(assets, "Materials"));
+
+            const string oldGuid = "11111111111111111111111111111111";
+            const string newGuid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            const string oldUnrelatedGuid = "22222222222222222222222222222222";
+
+            WriteShader(
+                broken,
+                "TextMeshPro_Distance Field",
+                oldGuid,
+                "//DummyShaderTextExporter\nShader \"TextMeshPro/Distance Field\"\n{\n}\n");
+            WriteShader(
+                actual,
+                "TMP_SDF",
+                newGuid,
+                "Shader \"TextMeshPro/Distance Field\"\n{\n}\n");
+            WriteShader(
+                broken,
+                "Unrelated",
+                oldUnrelatedGuid,
+                "//DummyShaderTextExporter\nShader \"Other/Unrelated\"\n{\n}\n");
+            WriteShader(
+                actual,
+                "TMP_Other",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "Shader \"Other/Different\"\n{\n}\n");
+
+            string material = Path.Combine(assets, "Materials", "Test.mat");
+            File.WriteAllText(
+                material,
+                "m_Shader: {fileID: 4800000, guid: " + oldGuid + ", type: 3}\n" +
+                "m_Unrelated: {fileID: 4800000, guid: " + oldUnrelatedGuid + ", type: 3}\n");
+
+            (int exitCode, string stdout, string stderr) = RunApp(broken, actual, assets);
+            AssertEqual(0, exitCode, $"shader name match exit code (stderr: {stderr})");
+            AssertTrue(
+                stdout.Contains(
+                    "Mapped 1 file(s) (1 matched by ShaderLab name; run with --verbose for details)",
+                    StringComparison.Ordinal),
+                $"concise summary includes ShaderLab matched count: {stdout}");
+
+            string expected =
+                "m_Shader: {fileID: 4800000, guid: " + newGuid + ", type: 3}\n" +
+                "m_Unrelated: {fileID: 4800000, guid: " + oldUnrelatedGuid + ", type: 3}\n";
+            AssertEqual(expected, File.ReadAllText(material), "shader GUID remapped while unrelated shader stays intact");
+
+            (exitCode, stdout, stderr) = RunApp("--verbose", "--dry-run", broken, actual, assets);
+            AssertEqual(0, exitCode, $"verbose shader run exit code (stderr: {stderr})");
+            AssertTrue(
+                stdout.Contains(
+                    $"Mapped: {oldGuid} -> {newGuid} (Shader \"TextMeshPro/Distance Field\": TextMeshPro_Distance Field.shader -> TMP_SDF.shader)",
+                    StringComparison.Ordinal),
+                $"verbose shader mapping line: {stdout}");
+            AssertTrue(
+                stdout.Contains("Mapped 1 file(s) (1 matched by ShaderLab name)", StringComparison.Ordinal),
+                $"verbose summary includes ShaderLab matched count: {stdout}");
+        }
+        finally
+        {
+            DeleteTempDir(root);
+        }
+    }
+
+    private static void TestFolderToFolderAmbiguousShaderName()
+    {
+        string root = CreateTempDir();
+        try
+        {
+            string assets = Path.Combine(root, "Assets");
+            string broken = Path.Combine(root, "BrokenShaders");
+            string actual = Path.Combine(root, "ActualShaders");
+            Directory.CreateDirectory(assets);
+            Directory.CreateDirectory(broken);
+            Directory.CreateDirectory(actual);
+
+            const string oldGuid = "33333333333333333333333333333333";
+            WriteShader(
+                broken,
+                "Broken",
+                oldGuid,
+                "//DummyShaderTextExporter\nShader \"Duplicate/Name\"\n{\n}\n");
+            WriteShader(
+                actual,
+                "DupA",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "Shader \"Duplicate/Name\"\n{\n}\n");
+            WriteShader(
+                actual,
+                "DupB",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "Shader \"Duplicate/Name\"\n{\n}\n");
+
+            string material = Path.Combine(assets, "Test.mat");
+            string original = "m_Shader: {fileID: 4800000, guid: " + oldGuid + ", type: 3}\n";
+            File.WriteAllText(material, original);
+
+            (int exitCode, string stdout, string stderr) = RunApp("--dry-run", broken, actual, assets);
+            AssertEqual(0, exitCode, $"ambiguous shader exit code (stderr: {stderr})");
+            AssertTrue(
+                stderr.Contains("Skipped ambiguous ShaderLab name", StringComparison.Ordinal) &&
+                stderr.Contains("Duplicate/Name", StringComparison.Ordinal),
+                $"ambiguous ShaderLab warning: {stderr}");
+            AssertTrue(stdout.Contains("No mappings found.", StringComparison.Ordinal), "ambiguous shader is skipped cleanly");
+            AssertEqual(original, File.ReadAllText(material), "ambiguous shader mapping must not modify files");
         }
         finally
         {
@@ -1081,6 +1240,91 @@ internal static class Program
         }
     }
 
+    private static void TestAutoDetectorShaderFolders()
+    {
+        string root = CreateTempDir();
+        try
+        {
+            string assets = Path.Combine(root, "Assets");
+            string dummy = Path.Combine(assets, "Shader");
+            string real = Path.Combine(assets, "TextMesh Pro", "Shaders");
+            Directory.CreateDirectory(Path.Combine(root, "ProjectSettings"));
+            Directory.CreateDirectory(dummy);
+            Directory.CreateDirectory(real);
+
+            const string oldGuid1 = "11111111111111111111111111111111";
+            const string oldGuid2 = "22222222222222222222222222222222";
+            const string realGuid1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            const string realGuid2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+            WriteShader(
+                dummy,
+                "TextMeshPro_Distance Field",
+                oldGuid1,
+                "//DummyShaderTextExporter\nShader \"TextMeshPro/Distance Field\"\n{\n}\n");
+            WriteShader(
+                dummy,
+                "TextMeshPro_Mobile_Distance Field",
+                oldGuid2,
+                "//DummyShaderTextExporter\nShader \"TextMeshPro/Mobile/Distance Field\"\n{\n}\n");
+            WriteShader(
+                real,
+                "TMP_SDF",
+                realGuid1,
+                "Shader \"TextMeshPro/Distance Field\"\n{\n}\n");
+            WriteShader(
+                real,
+                "TMP_SDF_Mobile",
+                realGuid2,
+                "Shader \"TextMeshPro/Mobile/Distance Field\"\n{\n}\n");
+
+            string material = Path.Combine(assets, "Test.mat");
+            File.WriteAllText(
+                material,
+                "m_Shader: {fileID: 4800000, guid: " + oldGuid1 + ", type: 3}\n" +
+                "m_Mobile: {fileID: 4800000, guid: " + oldGuid2 + ", type: 3}\n");
+
+            List<DetectedPackageSource> sources = PackageAutoDetector.DetectSources(root);
+            AssertEqual(1, sources.Count, "only the dummy shader folder is a broken source");
+            DetectedPackageSource source = sources[0];
+            AssertEqual(Path.GetFullPath(dummy), source.BrokenPath, "dummy shader folder is broken source");
+            AssertEqual(1, source.Candidates.Count, "one matching real shader folder");
+            DetectedPackagePair pair = source.BestMatch;
+            AssertEqual(Path.GetFullPath(real), pair.ActualPath, "real shader folder is actual target");
+            AssertEqual(PackageMappingMode.FolderToFolder, pair.Mode, "shader folder mode");
+            AssertTrue(pair.IsShaderPair, "pair is marked as shader pair");
+            AssertEqual("shaders", pair.MatchedItemKind, "shader item kind");
+            AssertEqual(2, pair.MatchCount, "two shader names matched");
+            AssertEqual(2, pair.TotalScripts, "broken shader folder shader count");
+            AssertEqual(100.0, pair.MatchPercentage, "shader coverage");
+            AssertEqual(2, pair.ExactNamespaceMatchCount, "exact ShaderLab matches");
+            AssertTrue(pair.SampleMatchedTypes.Contains("Shader \"TextMeshPro/Distance Field\""), "sample Distance Field");
+            AssertTrue(
+                pair.SampleMatchedTypes.Contains("Shader \"TextMeshPro/Mobile/Distance Field\""),
+                "sample Mobile Distance Field");
+            AssertTrue(
+                sources.All(s => !Path.GetFullPath(real).Equals(s.BrokenPath, StringComparison.OrdinalIgnoreCase)),
+                "real shader folder is never treated as a broken source");
+
+            (int exitCode, string stdout, string stderr) = RunAppWithInput("y\ny\n", root);
+            AssertEqual(0, exitCode, $"interactive shader auto exit code (stderr: {stderr})");
+            AssertTrue(stdout.Contains("2/2 shaders matched", StringComparison.Ordinal), "shader stats displayed");
+            AssertTrue(
+                stdout.Contains(
+                    "Samples: Shader \"TextMeshPro/Distance Field\", Shader \"TextMeshPro/Mobile/Distance Field\"",
+                    StringComparison.Ordinal),
+                $"shader samples displayed in confirmation prompt: {stdout}");
+            string expected =
+                "m_Shader: {fileID: 4800000, guid: " + realGuid1 + ", type: 3}\n" +
+                "m_Mobile: {fileID: 4800000, guid: " + realGuid2 + ", type: 3}\n";
+            AssertEqual(expected, File.ReadAllText(material), "shader GUIDs rewritten after confirmation");
+        }
+        finally
+        {
+            DeleteTempDir(root);
+        }
+    }
+
     private static (string Root, string Broken, string Actual, string Assets, string Prefab) CreateDetectedFolderProject()
     {
         string root = CreateTempDir();
@@ -1128,6 +1372,14 @@ internal static class Program
         string csPath = Path.Combine(directory, name + ".cs");
         File.WriteAllText(csPath, source);
         WriteMeta(csPath + ".meta", guid);
+    }
+
+    private static void WriteShader(string directory, string name, string guid, string source)
+    {
+        Directory.CreateDirectory(directory);
+        string shaderPath = Path.Combine(directory, name + ".shader");
+        File.WriteAllText(shaderPath, source);
+        WriteMeta(shaderPath + ".meta", guid);
     }
 
     private static void CopyFixtureDll(string destinationDllPath, string guid)

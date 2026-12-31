@@ -22,7 +22,7 @@ public static class GuidCorrector
             ? StringComparison.OrdinalIgnoreCase
             : StringComparison.Ordinal;
 
-    private sealed record MetaEntry(string RelativePath, string FileName, string Guid);
+    internal sealed record MetaEntry(string RelativePath, string FileName, string Guid);
 
     public static string? ReadGuidFromMeta(string metaPath)
     {
@@ -327,7 +327,7 @@ public static class GuidCorrector
         return true;
     }
 
-    private static List<MetaEntry> ReadMetaEntries(string rootPath, Action<string>? onWarning)
+    internal static List<MetaEntry> ReadMetaEntries(string rootPath, Action<string>? onWarning)
     {
         var entries = new List<MetaEntry>();
 

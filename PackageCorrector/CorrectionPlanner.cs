@@ -43,7 +43,159 @@ public static class CorrectionPlanner
             correct.Path,
             onMapped,
             onWarning);
-        return new CorrectionPlan(guidMap, []);
+        int shaderNameMatches = ApplyShaderNamePass(
+            incorrect.Path,
+            correct.Path,
+            guidMap,
+            onMapped,
+            onWarning,
+            onDetail);
+        return new CorrectionPlan(guidMap, [], ShaderNameMatchCount: shaderNameMatches);
+    }
+
+    /// <summary>
+    /// Pass 3 for Folder -> Folder: match remaining unmatched .shader.meta entries by exact
+    /// ShaderLab name declared in the sibling .shader files.
+    /// </summary>
+    private static int ApplyShaderNamePass(
+        string incorrectRoot,
+        string correctRoot,
+        Dictionary<string, string> guidMap,
+        Action<GuidMapping>? onMapped,
+        Action<string>? onWarning,
+        Action<string>? onDetail)
+    {
+        List<GuidCorrector.MetaEntry> unmatchedBroken = GuidCorrector
+            .ReadMetaEntries(incorrectRoot, onWarning)
+            .Where(static entry => entry.RelativePath.EndsWith(".shader.meta", StringComparison.OrdinalIgnoreCase))
+            .Where(entry => !guidMap.ContainsKey(entry.Guid))
+            .OrderBy(static entry => entry.RelativePath, StringComparer.Ordinal)
+            .ToList();
+        if (unmatchedBroken.Count == 0)
+        {
+            return 0;
+        }
+
+        List<GuidCorrector.MetaEntry> actualShaders = GuidCorrector
+            .ReadMetaEntries(correctRoot, onWarning)
+            .Where(static entry => entry.RelativePath.EndsWith(".shader.meta", StringComparison.OrdinalIgnoreCase))
+            .OrderBy(static entry => entry.RelativePath, StringComparer.Ordinal)
+            .ToList();
+        if (actualShaders.Count == 0)
+        {
+            return 0;
+        }
+
+        var actualByName = new Dictionary<string, List<GuidCorrector.MetaEntry>>(StringComparer.Ordinal);
+        foreach (GuidCorrector.MetaEntry actual in actualShaders)
+        {
+            string shaderPath = GetSiblingPath(correctRoot, actual.RelativePath);
+            if (!File.Exists(shaderPath))
+            {
+                continue;
+            }
+
+            ShaderInfo info;
+            try
+            {
+                info = ShaderParser.Parse(File.ReadAllText(shaderPath));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                onWarning?.Invoke($"Could not read '{shaderPath}': {ex.Message}");
+                continue;
+            }
+
+            if (string.IsNullOrEmpty(info.ShaderName))
+            {
+                onDetail?.Invoke($"No ShaderLab name found in '{actual.RelativePath[..^".meta".Length]}'; skipping.");
+                continue;
+            }
+
+            if (!actualByName.TryGetValue(info.ShaderName, out List<GuidCorrector.MetaEntry>? group))
+            {
+                group = [];
+                actualByName[info.ShaderName] = group;
+            }
+
+            group.Add(actual);
+        }
+
+        int shaderNameMatches = 0;
+        foreach (GuidCorrector.MetaEntry broken in unmatchedBroken)
+        {
+            string shaderPath = GetSiblingPath(incorrectRoot, broken.RelativePath);
+            if (!File.Exists(shaderPath))
+            {
+                continue;
+            }
+
+            ShaderInfo info;
+            try
+            {
+                info = ShaderParser.Parse(File.ReadAllText(shaderPath));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                onWarning?.Invoke($"Could not read '{shaderPath}': {ex.Message}");
+                continue;
+            }
+
+            string brokenShaderRelative = broken.RelativePath[..^".meta".Length];
+            if (string.IsNullOrEmpty(info.ShaderName))
+            {
+                onDetail?.Invoke($"No ShaderLab name found in '{brokenShaderRelative}'; skipping.");
+                continue;
+            }
+
+            if (!actualByName.TryGetValue(info.ShaderName, out List<GuidCorrector.MetaEntry>? actualGroup))
+            {
+                onDetail?.Invoke(
+                    $"No matching ShaderLab name \"{info.ShaderName}\" in actual package for '{brokenShaderRelative}'; skipping.");
+                continue;
+            }
+
+            if (actualGroup.Count > 1)
+            {
+                string candidates = string.Join(
+                    ", ",
+                    actualGroup.Select(static entry => $"'{entry.RelativePath[..^".meta".Length]}'"));
+                onWarning?.Invoke(
+                    $"Skipped ambiguous ShaderLab name \"{info.ShaderName}\": multiple actual .shader files declare it " +
+                    $"({candidates}); not mapping '{brokenShaderRelative}'.");
+                continue;
+            }
+
+            GuidCorrector.MetaEntry actual = actualGroup[0];
+            if (string.Equals(broken.Guid, actual.Guid, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string actualShaderRelative = actual.RelativePath[..^".meta".Length];
+            string mappingPath =
+                $"Shader \"{info.ShaderName}\": {brokenShaderRelative} -> {actualShaderRelative}";
+            int beforeCount = guidMap.Count;
+            GuidCorrector.TryAddMapping(
+                guidMap,
+                mappingPath,
+                broken.Guid,
+                actual.Guid,
+                onMapped,
+                onWarning);
+            if (guidMap.Count > beforeCount)
+            {
+                shaderNameMatches++;
+            }
+        }
+
+        return shaderNameMatches;
+    }
+
+    private static string GetSiblingPath(string rootPath, string metaRelativePath)
+    {
+        string relativeAssetPath = metaRelativePath[..^".meta".Length].Replace('/', Path.DirectorySeparatorChar);
+        return Path.Combine(rootPath, relativeAssetPath);
     }
 
     private static CorrectionPlan BuildDllToDll(
